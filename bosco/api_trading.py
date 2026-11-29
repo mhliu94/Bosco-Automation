@@ -59,9 +59,11 @@ TradingApiClient = ApiClient
 
 class OrderJournal:
     """Durable per-command intent, acknowledgment and outcome, under a shared lock."""
-    def __init__(self, directory: Path, account: str):
+    def __init__(self, directory: Path, account: str, ioc_wait_seconds=1):
         self.directory = directory
         self.account = account
+        self.ioc_wait_seconds = ioc_wait_seconds
+        self._ioc_clock = None
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -76,12 +78,35 @@ class OrderJournal:
             record = json.loads(path.read_text())
             if not isinstance(record, dict) or record.get("account") != self.account or record.get("command_id") != key:
                 raise ValueError
+            # Existing journals already timestamp the write that stored the ID.
+            # An unnumbered acceptance is never evidence of a known ticket.
+            if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+                self._stamp_ioc(record, record.get("updated_at") or path.stat().st_mtime)
             return record
         except (ValueError, OSError):
             raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from None
 
+    def _stamp_ioc(self, record, known_at):
+        record["ticket_known_at"] = known_at
+        record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+
+    def ioc_remaining(self, record):
+        due = record.get("ioc_cancel_due_at")
+        if due is None:
+            return 0
+        key = (record["command_id"], record["order_id"], due)
+        if self._ioc_clock is None or self._ioc_clock[0] != key:
+            interval = due - record["ticket_known_at"]
+            remaining = min(interval, max(0, due - time.time()))
+            self._ioc_clock = key, time.monotonic() + remaining
+        return max(0, self._ioc_clock[1] - time.monotonic())
+
     def save(self, key: str, record: dict):
-        record["updated_at"] = time.time()
+        now = time.time()
+        if record.get("order_id") and record.get("intent", {}).get("kill") and "ioc_cancel_due_at" not in record:
+            self._stamp_ioc(record, now)
+            self.ioc_remaining(record)
+        record["updated_at"] = now
         save_session(self.path(key), record)
 
     def records(self):
@@ -105,7 +130,8 @@ class ApiTrading:
         self.sleeper = sleeper
         self.directory = settings.work_dir / "api"
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.journal = OrderJournal(self.directory / "orders", str(settings.require("bosco.accountId")))
+        self.journal = OrderJournal(self.directory / "orders", str(settings.require("bosco.accountId")),
+                                    float(settings.get("api.fokWaitSeconds", 1)))
 
     def _lock(self):
         return OperationLock(self.directory / "operation.lock", float(self.settings.get("automation.lockTimeoutSeconds", 300)))
@@ -515,9 +541,14 @@ class ApiTrading:
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
         return row
 
-    def _cancel_one(self, identifier, record, key, *, recovering=False):
+    def _wait_ioc_deadline(self, record):
+        remaining = self.journal.ioc_remaining(record)
+        if remaining > 0:
+            self.sleeper(remaining)
+
+    def _cancel_one(self, identifier, record, key, *, recovering=False, verified_row=None):
         workflow_step("confirm_cancel", orderId=identifier)
-        row = self._detail(identifier)
+        row = verified_row if verified_row is not None else self._detail(identifier)
         identity = record.get("cancel_identity")
         if identity is not None and cancel_ticket_identity(row) != identity:
             raise OrderUncertain("Broker ticket identity changed during cancellation recovery")
@@ -540,7 +571,12 @@ class ApiTrading:
                     record["cancel_identity"] = cancel_ticket_identity(row)
                 self.journal.save(key, record)
             try:
-                self.client.write("withdraw", body, before_send=sent)
+                if verified_row is not None and not retry:
+                    self._wait_ioc_deadline(record)
+                if verified_row is not None and not retry and isinstance(self.client, TradingApiClient):
+                    self.client._withdraw_verified(identifier, row, before_send=sent)
+                else:
+                    self.client.write("withdraw", body, before_send=sent)
                 if not retry:
                     record["cancel_acknowledged_at"] = time.time()
                     self.journal.save(key, record)
@@ -624,8 +660,7 @@ class ApiTrading:
                 row = self._reconcile(record, key)
                 if kill and row["status"] not in TERMINAL:
                     workflow_step("fok_cancel")
-                    self.sleeper(float(self.settings.get("api.fokWaitSeconds", 2)))
-                    row = self._cancel_one(record["order_id"], record, key)
+                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
                 self._remember_order(record, row)
                 if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
                     record.update(phase="rejected", broker_status=row["status"])

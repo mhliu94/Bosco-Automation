@@ -319,11 +319,24 @@ class ApiClient:
         detail=self.read('order_detail',{'order_id_str':identifier}).payload['data']['order']
         if 'retry_identity' in body and not still_working_after_cancel(detail, body['retry_identity']):
             return {'order_id_str':identifier, 'skipped':True}
+        return self._withdraw_verified(identifier, detail, before_send=before_send)
+
+    @serialized
+    def _withdraw_verified(self, identifier, detail, *, before_send):
+        # The IOC workflow has already checked this exact broker row against the
+        # account and the original submission. A normal cancel reads it above.
+        if str(detail.get('id')) != identifier or any(
+                str(detail.get(k, '')) != v for k, v in self.account_context().items()):
+            raise ValueError('Cancellation detail does not match the exact account and order.')
         row=detail['native']
         # The read can renew the login and invalidate the earlier trading token.
         # Authenticate again before the cancellation's durable dispatch marker.
-        self._trade_ready()
-        extra['trade_session']=self.state['trade_session']
+        try:
+            self._trade_ready()
+        except AuthenticationRequired:
+            self._renew_read_session()
+            self._trade_ready()
+        extra={'trade_session':self.state['trade_session'],'terminal_type':'ANDROID'}
         fields={k:row[k] for k in ('market_code','stock_code','order_side','trade_type','order_qty','order_price','order_time','related_order_id') if row.get(k)}
         fields.update(order_id=identifier,terminal_type='ANDROID',ccy_code=row.get('ccy','USD'))
         extra.update({k:row[k] for k in ('extended_trading','order_txn_reference','orderdate','sys_date','consign_id','orderGroupID') if row.get(k)})

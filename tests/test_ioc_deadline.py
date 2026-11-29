@@ -1,0 +1,71 @@
+"""Test the ticket clock through the broker workflow and durable journal."""
+import json
+import time
+
+import pytest
+import test_api_trading as fixtures
+from bosco.api_trading import OrderJournal
+
+
+@pytest.mark.parametrize("detail_seconds", [0.35, 1.7])
+def test_submit_and_status_latency_use_the_same_ticket_deadline(monkeypatch, detail_seconds):
+    harness = fixtures.TradingTests()
+    harness.setUp()
+    api = harness.api
+    api.journal.ioc_wait_seconds = 1
+    clock = [1_800_000_000.0]
+    known = []
+    cancel = []
+    def advance(seconds):
+        clock[0] += seconds
+    orig_write = harness.broker.write
+    orig_detail = api._detail
+    def write(operation, body, *, before_send):
+        if operation == "submit":
+            advance(2.4)
+            result = orig_write(operation, body, before_send=before_send)
+            known.append(clock[0])
+            return result
+        def mark():
+            before_send()
+            cancel.append(clock[0])
+        return orig_write(operation, body, before_send=mark)
+    def detail(identifier):
+        advance(detail_seconds)
+        return orig_detail(identifier)
+    try:
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(api, "_detail", detail)
+        monkeypatch.setattr(harness.broker, "write", write)
+        api.sleeper = advance
+        api.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        stored = api.journal.read("test-command")
+        assert stored["ticket_known_at"] == known[0]
+        assert stored["ioc_cancel_due_at"] == known[0] + 1
+        assert len(cancel) == 1
+        assert cancel[0] - known[0] == pytest.approx(max(1, detail_seconds), abs=1e-5)
+    finally:
+        harness.doCleanups()
+
+
+def test_late_verified_id_starts_once_and_survives_reopen(tmp_path, monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    journal = OrderJournal(tmp_path, "A")
+    record = {"account":"A", "command_id":"c", "intent":{"kill":True}, "phase":"dispatched", "sent_at":50.}
+    journal.save("c", record)
+    assert "ioc_cancel_due_at" not in record
+    clock[0] = 130.
+    record.update(phase="accepted", order_id="123")
+    journal.save("c", record)
+    assert record["ioc_cancel_due_at"] == 131.
+    clock[0] = 150.
+    restored = OrderJournal(tmp_path, "A").read("c")
+    journal.save("c", restored)
+    assert restored["ioc_cancel_due_at"] == 131.
+    # For old journals the last pre-upgrade write already establishes the ID.
+    restored.pop("ticket_known_at")
+    restored.pop("ioc_cancel_due_at")
+    journal.path("c").write_text(json.dumps({**restored, "updated_at":135.}))
+    assert journal.read("c")["ioc_cancel_due_at"] == 136.

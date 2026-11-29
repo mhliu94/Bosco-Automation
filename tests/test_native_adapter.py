@@ -144,7 +144,7 @@ def test_cancel_uses_the_trading_token_after_detail_read_renewal(client, monkeyp
     client.state['trade_session']='before-read'
     def detail(*args,**kwargs):
         client.state['trade_session']='after-read'
-        return ApiResult('order_detail',200,0,0,'',{'data':{'order':{'native':native_order()}}})
+        return ApiResult('order_detail',200,0,0,'',{'data':{'order':{**client.account_context(), 'id':'BSL-9007199254740993123','native':native_order()}}})
     monkeypatch.setattr(client,'read',detail)
     client.write('withdraw',{'order_id_str':'BSL-9007199254740993123'},before_send=lambda:None)
     assert client.connection.calls[-1][0]=='cancel_order'

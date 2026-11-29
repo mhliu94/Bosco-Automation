@@ -220,7 +220,10 @@ class TradingTests(unittest.TestCase):
                     self.api.cancel_all()
                 else:
                     self.api.limit_order("BIYA", "2.28", "2", "Buy", kill=kind == "fok")
-                self.assertEqual(sleeps, [5, 2] if kind == "fok" else [5])
+                self.assertEqual(sleeps[0], 5)
+                self.assertEqual(len(sleeps), 2 if kind == "fok" else 1)
+                if kind == "fok":
+                    self.assertTrue(0 < sleeps[1] <= 1)
 
     def test_market_uses_current_cards_and_exact_broker_id_without_a_price(self):
         result = self.api.market_order("biya", "2", "BUY")
@@ -682,7 +685,10 @@ class TradingTests(unittest.TestCase):
         self.broker.cancel_status = "PartialWithdrawal"
         result = self.api.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
         self.assertEqual(result["status"], "PartialWithdrawal")
-        self.assertEqual(self.sleeps, [0, 2])
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertEqual(self.sleeps[0], 0)
+        self.assertGreater(self.sleeps[1], 0)
+        self.assertLessEqual(self.sleeps[1], 1)
         self.assertEqual([x[1] for x in self.broker.writes()], ["submit", "withdraw"])
         command_context.set("filled-command")
         self.broker.initial_status = "FilledStatus"
