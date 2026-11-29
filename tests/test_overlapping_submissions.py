@@ -71,3 +71,31 @@ def test_restart_finishes_the_exact_handoff_only_once():
         assert len(br.writes("submit"))==len(br.writes("withdraw"))==1
     finally:
         api.stop_ticket_lane();case.doCleanups()
+
+
+def test_prior_day_exact_history_releases_only_the_matching_reservation():
+    import time
+    from datetime import datetime, timezone
+    case = fixtures.TradingTests()
+    case.setUp()
+    api, broker = case.api, case.broker
+    try:
+        result = api.limit_order("BIYA","2.28","2","Buy")
+        key, ticket = "test-command", result["orderId"]
+        original = api.journal.read(key)
+        sent = int(time.time()) - 2*86400
+        original["sent_at"] = sent
+        original["order_snapshot"]["created_at"] = datetime.fromtimestamp(sent, timezone.utc).isoformat()
+        api.journal.save(key, original)
+        api.start_ticket_lane()
+        broker.orders[ticket].update(status="CanceledStatus", submitted_at=str(sent+60))
+        with pytest.raises(ValueError,match="creation time"):
+            api.refresh_prior_day_reservation()
+        assert ticket in api.ticket_lane.reservations("BUY")
+        broker.orders[ticket]["submitted_at"] = str(sent)
+        api.refresh_prior_day_reservation()
+        assert not api.ticket_lane.reservations("BUY")
+        assert len(broker.writes("submit")) == 1 and not broker.writes("withdraw")
+    finally:
+        api.stop_ticket_lane()
+        case.doCleanups()

@@ -247,6 +247,8 @@ class TradingRunner:
             if scheduled_recovery and self.backend == "api" and self.running:
                 try:
                     self._operation("recover", {})
+                    if callable(getattr(type(self.api_executor), "refresh_prior_day_reservation", None)):
+                        self.api_executor.refresh_prior_day_reservation()
                 except AuthenticationRequired as error:
                     self._authentication_required(error)
                 except Exception as error:

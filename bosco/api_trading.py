@@ -167,6 +167,38 @@ class ApiTrading:
             lane.close()
             self.ticket_lane = None
 
+    def refresh_prior_day_reservation(self):
+        """Check one carried DAY ticket on the holdings timer using the shared account connection."""
+        from zoneinfo import ZoneInfo
+        from .order_status import order_snapshot, timestamp
+        lane = getattr(self, "ticket_lane", None)
+        if lane is None or lane.pending():
+            return
+        with lane.db() as db:
+            carried = db.execute("""SELECT command,ticket FROM ticket_work WHERE account=? AND state='resting'
+                ORDER BY command<=?,command""", (lane.account, getattr(self, "_last_history_command", ""))).fetchall()
+        zone = ZoneInfo(self.settings.get("api.orderTimezone", "America/New_York"))
+        now = datetime.now(timezone.utc)
+        for key, ticket in carried:
+            record = self.journal.read(key)
+            if not record or record.get("order_id") != ticket or not record.get("sent_at"):
+                continue
+            sent = datetime.fromtimestamp(record["sent_at"], zone)
+            if sent.date() >= now.astimezone(zone).date():
+                continue
+            self._last_history_command = key
+            # _reconcile validates the original signed order and account. This
+            # branch is reachable only with the exact ticket already recorded.
+            row = self._reconcile(record, key)
+            snapshot = order_snapshot(row, self.settings, observed_at=now, command_id=key)
+            created = timestamp(snapshot["created_at"])
+            original = (record.get("order_snapshot") or {}).get("created_at")
+            if (original and created != timestamp(original)) or (not original and abs((created-sent).total_seconds()) > 60):
+                raise ValueError("Historical ticket creation time differs from the original reservation")
+            lane.observe([snapshot])
+            LOG.info("Carried order reservation checked status=%s", snapshot["status"])
+            return
+
     def _settle_ticket(self, key):
         worker = copy.copy(self)
         worker.journal = OrderJournal(self.journal.directory, self.journal.account, self.journal.ioc_wait_seconds)
