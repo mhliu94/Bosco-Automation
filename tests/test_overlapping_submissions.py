@@ -99,3 +99,38 @@ def test_prior_day_exact_history_releases_only_the_matching_reservation():
     finally:
         api.stop_ticket_lane()
         case.doCleanups()
+
+
+@pytest.mark.parametrize("terminal_second,quantity,releases", [(0,2,True),(7,2,True),(4,2,False),(7,3,False)])
+def test_prior_day_reservation_uses_its_exact_confirmed_cancel(terminal_second, quantity, releases):
+    import time
+    from datetime import datetime, timezone
+    case = fixtures.TradingTests()
+    case.setUp()
+    api = case.api
+    try:
+        ticket = api.limit_order("BIYA","2.28","2","Buy")["orderId"]
+        original = api.journal.read("test-command")
+        sent = int(time.time()) - 2*86400
+        def stamp(offset):
+            return datetime.fromtimestamp(sent+offset, timezone.utc).isoformat()
+        original.update(sent_at=sent+.1)
+        original["order_snapshot"]["created_at"] = stamp(0)
+        api.journal.save("test-command", original)
+        receipt = dict(original["order_snapshot"], status="CANCELED", created_at=stamp(terminal_second), quantity=quantity)
+        cancel_key = "cancel:"+ticket
+        api.journal.save(cancel_key, {"account":api.journal.account, "command_id":cancel_key, "order_id":ticket,
+                         "cancel_sent_at":sent+7.2, "phase":"finished", "status":"CanceledStatus", "order_snapshot":receipt})
+        api.start_ticket_lane()
+        api._detail = Mock(side_effect=ValueError("history unavailable"))
+        if releases:
+            api.refresh_prior_day_reservation()
+            api._detail.assert_not_called()
+            assert not api.ticket_lane.reservations("BUY")
+        else:
+            with pytest.raises(ValueError,match="history unavailable"):
+                api.refresh_prior_day_reservation()
+            assert ticket in api.ticket_lane.reservations("BUY")
+    finally:
+        api.stop_ticket_lane()
+        case.doCleanups()

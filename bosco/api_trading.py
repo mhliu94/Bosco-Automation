@@ -187,6 +187,12 @@ class ApiTrading:
             if sent.date() >= now.astimezone(zone).date():
                 continue
             self._last_history_command = key
+            terminal = self._recorded_cancel_terminal(record, zone)
+            if terminal:
+                lane.observe([terminal])
+                if lane.owner(ticket)[1] == "done":
+                    LOG.info("Carried order reservation released from confirmed cancellation status=%s", terminal["status"])
+                    return
             # _reconcile validates the original signed order and account. This
             # branch is reachable only with the exact ticket already recorded.
             row = self._reconcile(record, key)
@@ -198,6 +204,32 @@ class ApiTrading:
             lane.observe([snapshot])
             LOG.info("Carried order reservation checked status=%s", snapshot["status"])
             return
+
+    def _recorded_cancel_terminal(self, original, zone):
+        from .order_status import STATUS, timestamp
+        ticket = original["order_id"]
+        cancel = self.journal.read("cancel:" + ticket)
+        if not (cancel and cancel.get("phase") == "finished" and cancel.get("order_id") == ticket
+                and cancel.get("status") in TERMINAL):
+            return None
+        first = original.get("order_snapshot") or {}
+        final = cancel.get("order_snapshot") or {}
+        if (first.get("account_id") != self.journal.account or first.get("order_id") != ticket
+                or final.get("status") != STATUS[cancel["status"]]
+                or any(first.get(k) != final.get(k) for k in
+                       ("account_id","order_id","symbol","side","quantity","order_type","limit_price","currency"))):
+            return None
+        created, observed = timestamp(first.get("created_at")), timestamp(final.get("created_at"))
+        if created != observed:
+            # Some stored final rows carry the cancellation's second in the
+            # native order-time field. The original exact-ID cancel journal,
+            # broker-confirmed terminal and original ticket terms must all match.
+            dispatched = cancel.get("cancel_sent_at")
+            if (not dispatched or not original["sent_at"] <= dispatched <= cancel["updated_at"]
+                    or created.astimezone(zone).date() != observed.astimezone(zone).date()
+                    or int(observed.timestamp()) != int(dispatched)):
+                return None
+        return final
 
     def _settle_ticket(self, key):
         worker = copy.copy(self)
