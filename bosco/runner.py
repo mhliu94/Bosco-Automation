@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .holdings_timer import HoldingsTimer, PositionProjection
+from .ticket_lane import submission_window
 from .config import Settings, execution_backend
 from .diagnostics import command_context, error_detail
 from .lock import OperationLock
@@ -190,7 +191,17 @@ class TradingRunner:
         from .delta_order_monitor import DeltaOrderMonitor
         return DeltaOrderMonitor(self, producer)
 
+    def _followup_failure(self, command_id, error):
+        from .api import AuthenticationRequired
+        if isinstance(error, AuthenticationRequired):
+            self._authentication_required(error)
+        else:
+            self._needs_recovery = True
+
     def _observe_positions(self, snapshots):
+        lane = getattr(getattr(self,"api_executor",None), "ticket_lane", None)
+        if lane is not None:
+            lane.observe(snapshots)
         if self.holdings is not None:
             try:
                 self.holdings.observe(snapshots)
@@ -213,7 +224,7 @@ class TradingRunner:
                     self._publish_orders(producer, result.get("orders", []))
                 except Exception as error:
                     LOG.error("Order status refresh failed error_type=%s", type(error).__name__)
-            self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._trading_enabled()))
+            self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._effective_trading_enabled()))
             if self.backend == "api" and self.running:
                 (self.settings.work_dir / "api/authentication.json").unlink(missing_ok=True)
             LOG.info("Published timer holdings checkpoint.")
@@ -244,6 +255,9 @@ class TradingRunner:
     def _signal(self, signum, frame) -> None:
         LOG.info("Signal %s received; stopping after the current operation.", signum)
         self.running = False
+
+    def _effective_trading_enabled(self):
+        return self._trading_enabled() and not self._needs_recovery
 
     def _trading_enabled(self) -> bool:
         if not self.state_path.exists():
@@ -374,7 +388,12 @@ class TradingRunner:
             from .api import AuthenticationRequired
             try:
                 if self.backend == "api":
-                    self._operation("recover", {})
+                    from .api_trading import OrderUncertain
+                    try:
+                        self._operation("recover", {})
+                    except OrderUncertain:
+                        self._needs_recovery = True
+                        LOG.warning("Account awaiting exact order reconciliation at startup")
                     if self.api_executor is not None:
                         self.api_executor.price_books.start()
                 self._run_kafka()
@@ -450,6 +469,9 @@ class TradingRunner:
             self.order_monitor = self._make_order_monitor(order_producer)
             if self.order_monitor is not None:
                 self.order_monitor.start()
+            if self.backend == "api" and self.order_monitor is not None and callable(getattr(self.api_executor,"start_ticket_lane",None)):
+                self.api_executor.start_ticket_lane(self._followup_failure)
+                self.order_monitor.api.full_order_poll = True
             self.holdings_timer.start(wait_initial=True)
             while self.running and not self.stop_path.exists():
                 if self._needs_recovery:
@@ -517,8 +539,11 @@ class TradingRunner:
                     else:
                         command_stage = "execute"
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
-                        with latency.span("command_execution", plan.kind, command):
-                            self._operation(plan.kind, plan.arguments)
+                        with latency.span("command_execution", plan.kind, command), submission_window(
+                                lambda: not self.running or command_is_stale(command, maximum_age)):
+                            outcome = self._operation(plan.kind, plan.arguments)
+                            if isinstance(outcome,dict) and outcome.get("completion_pending"):
+                                command_outcome = "acknowledged_pending"
                     command_stage = "commit"
                     consumer.commit(message=message, asynchronous=False)
                     committed = True
@@ -578,6 +603,8 @@ class TradingRunner:
                     if command_token is not None:
                         command_context.reset(command_token)
         finally:
+            if self.backend == "api" and callable(getattr(self.api_executor,"stop_ticket_lane",None)):
+                self.api_executor.stop_ticket_lane()
             self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()

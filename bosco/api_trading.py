@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+import copy
 import hashlib
 import json
 import logging
@@ -15,6 +16,7 @@ from .api import (ApiClient, ApiError, AuthenticationRequired, SessionError, Tra
 from .diagnostics import command_context, error_detail, logged_workflow, workflow_attempt, workflow_retry, workflow_step
 from .lock import OperationLock
 from .orders import OrderAutomation
+from .ticket_lane import AlreadyCancelling, TicketLane, check_submission_window, claim_managed_cancel
 
 LOG = logging.getLogger("bosco")
 TERMINAL = {"FilledStatus", "CanceledStatus", "PartialWithdrawal", "RejectedStatus", "ExpiredStatus"}
@@ -133,6 +135,75 @@ class ApiTrading:
         self.journal = OrderJournal(self.directory / "orders", str(settings.require("bosco.accountId")),
                                     float(settings.get("api.fokWaitSeconds", 1)))
 
+    def start_ticket_lane(self, on_failure=None):
+        self.client.share_order_reads = True
+        self.ticket_lane = TicketLane(self.directory / "ticket-work.sqlite3", self.journal.account, self._settle_ticket,
+                                      on_failure=on_failure,blocked_error=OrderUncertain)
+        # An accepted ticket or a pending cancellation can survive the runner.
+        from .order_status import OrderStatusPublisher
+        publisher = OrderStatusPublisher(self.settings)
+        for record in self.journal.records():
+            result = record.get("result") or {}
+            ticket = record.get("order_id")
+            if not ticket or result.get("status") not in ACTIVE:
+                continue
+            owner = self.ticket_lane.owner(ticket)
+            if owner and owner[1] == "done":
+                continue
+            if owner is None:
+                intent = record["intent"]
+                self.ticket_lane.register(record["command_id"], ticket, intent["symbol"], intent["side"].upper(),
+                                          intent["quantity"], record["request"].get("price"), resting_fill=result["filledQty"])
+            report = publisher._read(ticket)
+            latest = (report.get("queued") or [report.get("pending") or report.get("published")])[-1]
+            if latest:
+                self.ticket_lane.observe([latest])
+        for item in self.ticket_lane.pending():
+            self.ticket_lane.submit(item["command"])
+
+    def stop_ticket_lane(self):
+        lane = getattr(self, "ticket_lane", None)
+        if lane is not None:
+            lane.close()
+            self.ticket_lane = None
+
+    def _settle_ticket(self, key):
+        worker = copy.copy(self)
+        worker.journal = OrderJournal(self.journal.directory, self.journal.account, self.journal.ioc_wait_seconds)
+        token = command_context.set(key)
+        try:
+            with worker._completion_lock(key):
+                record = worker.journal.read(key)
+                if not record or not record.get("order_id") or not record.get("sent_at"):
+                    raise OrderUncertain("Follow-up has no verified original ticket")
+                if record.get("result"):
+                    result = record["result"]
+                elif record["phase"] == "rejected":
+                    self.ticket_lane.finish(key, terminal=True, filled=record.get("confirmed_fill", "0"))
+                    return
+                else:
+                    result = worker._finish_order(record, key, bool(record["intent"].get("kill")))
+                self.ticket_lane.finish(key, terminal=result["status"] in TERMINAL, filled=result["filledQty"])
+        except OrderFailed:
+            record = worker.journal.read(key)
+            self.ticket_lane.finish(key, terminal=True, filled=record.get("confirmed_fill", "0"))
+        finally:
+            command_context.reset(token)
+
+    def _completion_lock(self, key):
+        name = self.journal.path(key).with_suffix(".lock").name
+        return OperationLock(self.directory / "ticket-locks" / name, float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+
+    def _handoff(self, record, key):
+        ticket = record["order_id"]
+        intent = record["intent"]
+        self.ticket_lane.register(key, ticket, intent["symbol"], intent["side"].upper(),
+                                  intent["quantity"], record["request"].get("price"))
+        record["phase"] = "managed"
+        self.journal.save(key, record)
+        self.ticket_lane.submit(key)
+        return {"ok":True, "submitted":True, "orderId":ticket, "completion_pending":True, "kill":intent["kill"]}
+
     def _lock(self):
         return OperationLock(self.directory / "operation.lock", float(self.settings.get("automation.lockTimeoutSeconds", 300)))
 
@@ -159,12 +230,12 @@ class ApiTrading:
                 self.sleeper(float(self.settings.get("api.readRetryDelaySeconds", 0.25)))
         raise AssertionError("unreachable")
 
-    def _orders(self) -> list[dict]:
+    def _orders(self, *, include_terminal=False) -> list[dict]:
         context = self.client.account_context()
         output, seen = [], set()
         maximum = int(self.settings.get("api.maxOrderPages", 100))
         for page in range(1, maximum + 1):
-            data = self._read("orders", {"account_channel": context["account_channel"], "status": 1,
+            data = self._read("orders", {"account_channel": context["account_channel"], "status": 0 if include_terminal else 1,
                                          "page": page, "limit": 100})
             rows = data.get("orders")
             if not isinstance(rows, list) or type(data.get("has_more")) is not bool:
@@ -250,13 +321,16 @@ class ApiTrading:
         tracking.save()
         seen = set()
         try:
-            rows = self._orders()
+            rows = self._orders(include_terminal=True) if getattr(self,"full_order_poll",False) else self._orders()
         except (ApiError, TransportError, ValueError) as error:
             rows, errors = [], 1
             LOG.error("Today's open orders query failed error_type=%s; will retry on next holdings refresh.",
                       type(error).__name__)
         for row in rows:
             identifier = order_id(row)
+            if (getattr(self,"full_order_poll",False) and row.get("status") in TERMINAL and identifier not in commands
+                    and identifier not in tracking.data["pending"]):
+                continue
             if tracking.terminal(identifier):
                 continue
             try:
@@ -298,7 +372,9 @@ class ApiTrading:
 
     @logged_workflow
     def query(self, *, include_orders=True) -> dict:
-        with self._lock():
+        guard = self._lock() if include_orders else OperationLock(self.directory / "holdings-read.lock",
+            float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+        with guard:
             workflow_attempt(1)
             workflow_step("read_positions")
             context = self.client.account_context()
@@ -434,11 +510,18 @@ class ApiTrading:
         owned = decimal(row["quantity"], "owned quantity")
         available = decimal(row["available_quantity"], "available quantity")
         pending = Decimal(0)
+        broker_reservations = {}
         for order in self._orders():
             if order.get("status") not in ACTIVE | TERMINAL:
                 raise ValueError("Unknown order status prevents a reliable sell availability check.")
             if order.get("counter_id") == counter and int(order["action"]) == 2 and order["status"] in ACTIVE:
-                pending += max(Decimal(0), decimal(order["quantity"]) - decimal(order["executed_qty"]))
+                remaining = max(Decimal(0), decimal(order["quantity"]) - decimal(order["executed_qty"]))
+                broker_reservations[order_id(order)] = remaining
+                pending += remaining
+        lane = getattr(self, "ticket_lane", None)
+        if lane is not None:
+            for ticket,(remaining,_) in lane.reservations("SELL", counter.split("/")[-1]).items():
+                pending += max(Decimal(0), remaining - broker_reservations.get(ticket,Decimal(0)))
         sellable = max(Decimal(0), min(available, owned - pending))
         if decimal(quantity) > sellable:
             raise ValueError(f"Sell exceeds available long shares after open sells "
@@ -446,7 +529,10 @@ class ApiTrading:
                              f"available={available}, pending_sells={pending}); short selling is disabled.")
 
     def _guard_submission(self):
+        lane = getattr(self, "ticket_lane", None)
+        managed = {(row["command"],row["ticket"]) for row in lane.pending() if row["state"]=="active"} if lane else set()
         if any(row.get("sent_at") and row.get("phase") not in {"finished", "rejected"}
+               and not (row.get("phase")=="managed" and (row.get("command_id"),row.get("order_id")) in managed)
                for row in self.journal.records()):
             raise OrderUncertain("A previous submission is unresolved; reconcile the order journal before placing another order.")
 
@@ -476,6 +562,22 @@ class ApiTrading:
         self._check_account(channel, self.client.account_context())
         if not channel.get("support_trade") or channel.get("restricted"):
             raise ValueError("The account cannot trade this security.")
+        lane = getattr(self, "ticket_lane", None)
+        if lane is not None and side == "Buy":
+            holds = lane.reservations("BUY")
+            if holds:
+                if price is None:
+                    raise ValueError("A new market buy needs a verified price cap while other buys are open")
+                available = info.get("verified_usd_available")
+                if available is None:
+                    cash = self._read("cash")
+                    balances = [r for r in cash.get("cash_balance",[]) if r.get("currency")=="USD"]
+                    if cash.get("account_channel") != self.client.account_context()["account_channel"] or len(balances)!=1:
+                        raise ValueError("Cannot verify USD cash for overlapping buy orders")
+                    available = balances[0]["balance"]
+                reserved = sum(qty*limit for qty,limit in holds.values())
+                if decimal(quantity) * decimal(OrderAutomation.order_price(price, side)) + reserved > decimal(available):
+                    raise ValueError("Buy exceeds verified USD cash after outstanding reservations")
         lot = decimal(info["buy_lot_size" if side == "Buy" else "sell_lot_size"], "lot size")
         if lot <= 0 or decimal(quantity) % lot:
             raise ValueError("Quantity is not a multiple of the supported lot size.")
@@ -564,6 +666,7 @@ class ApiTrading:
             if retry:
                 body["retry_identity"] = record["cancel_identity"]
             def sent():
+                claim_managed_cancel(self.directory / "ticket-work.sqlite3", self.journal.account, identifier, retry=retry)
                 if retry:
                     record["cancel_retry_sent_at"] = time.time()
                 else:
@@ -580,7 +683,12 @@ class ApiTrading:
                 if not retry:
                     record["cancel_acknowledged_at"] = time.time()
                     self.journal.save(key, record)
+            except AlreadyCancelling:
+                pass
             except (ApiError, SessionError):
+                lane = getattr(self, "ticket_lane", None)
+                if lane is not None and record.get("cancel_sent_at"):
+                    lane.block_ticket(identifier)
                 workflow_retry("Cancel response was not confirmed; checking its order status")
         elif recovering:
             return row
@@ -594,7 +702,7 @@ class ApiTrading:
                 return row
         raise OrderUncertain("Cancellation is still unconfirmed; no additional cancel was sent.", submitted=bool(record.get("request")))
 
-    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False):
+    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False, recovery=False):
         symbol = OrderAutomation.normalize_symbol(symbol)
         side = OrderAutomation.normalize_side(side)
         quantity = OrderAutomation.positive_number(quantity, "quantity")
@@ -618,9 +726,20 @@ class ApiTrading:
                     return {**record["result"], "deduplicated": True}
                 if record["phase"] == "rejected":
                     raise ValueError("This command was previously rejected; use a new command ID for a new intent.")
+            lane = getattr(self, "ticket_lane", None)
+            if not recovery and record and record["phase"] == "managed" and lane:
+                return {"ok":True, "submitted":True, "orderId":record["order_id"], "completion_pending":True, "deduplicated":True}
             if not record or record["phase"] == "prepared":
+                if lane and price is None:
+                    lane.await_capacity(exclusive=True)
                 workflow_step("prepare_ticket")
-                body, pricing = self._prepare(symbol, quantity, side, price)
+                # Read-only preflight can run while verified tickets are settling.
+                # If capacity still fills the account afterwards, refresh the
+                # observations before dispatching against the newly available slot.
+                while True:
+                    body, pricing = self._prepare(symbol, quantity, side, price)
+                    if lane is None or not lane.await_capacity(exclusive=price is None):
+                        break
                 # Internal journal identifier only; BSL does not echo a verified
                 # client idempotency key. Never match a lost send by symbol/time.
                 previous = [int(row["request"]["client_request_id"]) for row in self.journal.records() if row.get("request")]
@@ -630,6 +749,9 @@ class ApiTrading:
                           "intent": intent, "request": body, "pricing": pricing, "phase": "prepared"}
                 self.journal.save(key, record)
                 def sent():
+                    check_submission_window()
+                    if lane:
+                        lane.check_writable()
                     record.update(phase="dispatched", sent_at=time.time())
                     self.journal.save(key, record)
                 workflow_step("submit")
@@ -655,28 +777,42 @@ class ApiTrading:
             if record["phase"] == "ambiguous" or record["phase"] == "dispatched":
                 workflow_retry("Submission response is ambiguous; reconciling without resubmission")
                 workflow_attempt(2)
-            workflow_step("confirm_result")
-            try:
-                row = self._reconcile(record, key)
-                if kill and row["status"] not in TERMINAL:
-                    workflow_step("fok_cancel")
-                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
-                self._remember_order(record, row)
-                if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
-                    record.update(phase="rejected", broker_status=row["status"])
-                    self.journal.save(key, record)
-                    raise OrderFailed(row["status"])
-                result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
-                          "status": row["status"], "filledPrice": row.get("executed_price", ""),
-                          "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
-                if record.get("pricing"):
-                    result["pricing"] = record["pricing"]
-                record.update(phase="finished", result=result)
-                self.journal.save(key, record)
+            if not recovery and lane and price is not None and record.get("order_id") and record["phase"] == "accepted":
+                return self._handoff(record,key)
+            with self._completion_lock(key):
+                record = self.journal.read(key)
+                if record.get("result"):
+                    return {**record["result"], "deduplicated":True}
+                result = self._finish_order(record, key, kill)
+                if lane:
+                    if result["status"] not in TERMINAL:
+                        lane.register(key, result["orderId"], symbol, side.upper(), quantity, record["request"].get("price"))
+                    lane.finish(key, terminal=result["status"] in TERMINAL, filled=result["filledQty"])
                 return result
-            except (SessionError, ApiError, ValueError, OSError, KeyError) as error:
-                raise OrderUncertain("Order was acknowledged but confirmation failed; inspect its recorded order ID.",
-                                     submitted=bool(record.get("order_id"))) from error
+
+    def _finish_order(self, record, key, kill):
+        workflow_step("confirm_result")
+        try:
+            row = self._reconcile(record, key)
+            if kill and row["status"] not in TERMINAL:
+                workflow_step("fok_cancel")
+                row = self._cancel_one(record["order_id"], record, key, verified_row=row)
+            self._remember_order(record, row)
+            if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
+                record.update(phase="rejected", broker_status=row["status"], confirmed_fill=row.get("executed_qty","0"))
+                self.journal.save(key, record)
+                raise OrderFailed(row["status"])
+            result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
+                      "status": row["status"], "filledPrice": row.get("executed_price", ""),
+                      "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
+            if record.get("pricing"):
+                result["pricing"] = record["pricing"]
+            record.update(phase="finished", result=result)
+            self.journal.save(key, record)
+            return result
+        except (SessionError, ApiError, ValueError, OSError, KeyError) as error:
+            raise OrderUncertain("Order was acknowledged but confirmation failed; inspect its recorded order ID.",
+                                 submitted=bool(record.get("order_id"))) from error
 
     def recover_pending(self):
         """Reconcile interrupted commands before the runner accepts new work.
@@ -711,11 +847,14 @@ class ApiTrading:
                 continue
             if not record.get("sent_at") or record.get("phase") in {"finished", "rejected"}:
                 continue
+            lane = getattr(self, "ticket_lane", None)
+            if lane and lane.owns(record["command_id"]):
+                continue
             intent = record["intent"]
             token = command_context.set(record["command_id"])
             try:
                 try:
-                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"])
+                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"], recovery=True)
                 except OrderFailed as error:
                     # The exact ticket was reconciled and its terminal failure
                     # saved. It cannot fill later or block startup indefinitely.
