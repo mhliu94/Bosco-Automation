@@ -19,7 +19,7 @@ def test_parallel_current_order_checks_share_one_read_and_preserve_private_resul
 
 
 def test_a_write_invalidates_an_inflight_order_list():
-    batch=OrderBatch()
+    batch=OrderBatch(clock=lambda: 1.0)
     enter=threading.Event();release=threading.Event();calls=[]
     def load():
         calls.append(1)
