@@ -139,7 +139,11 @@ class TradingTests(unittest.TestCase):
         self.broker.orders = {"11": broker_order("11"), "12": broker_order("12")}
         self.api.cancel_order("11", dry_run=True)
         self.assertEqual(self.broker.writes(), [])
+        self.broker.calls.clear()
         self.assertTrue(self.api.cancel_order("11")["canceled"])
+        before_write = self.broker.calls[:next(i for i,c in enumerate(self.broker.calls) if c[0]=="POST")]
+        self.assertEqual(sum(c[:2]==("GET","order_detail") for c in before_write), 1)
+
         self.api.cancel_order("11")
         self.assertEqual(len(self.broker.writes()), 1)
         self.assertEqual(self.broker.orders["12"]["status"], "NewStatus")
@@ -968,3 +972,21 @@ class TradingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_journal_scan_reuses_decoding_and_notices_external_replacement(tmp_path, monkeypatch):
+    from bosco.api_trading import OrderJournal
+    a, b = (OrderJournal(tmp_path, "A") for _ in range(2))
+    a.save("cmd", {"command_id":"cmd","account":"A","phase":"prepared"})
+    original = json.load
+    calls = []
+    def traced(stream, **kwargs):
+        calls.append(stream.name)
+        return original(stream, **kwargs)
+    monkeypatch.setattr(json,"load",traced)
+    observed = list(a.records())
+    observed[0]["phase"] = "never persisted"
+    assert list(a.records())[0]["phase"] == "prepared"
+    assert len(calls) == 1
+    b.save("cmd", {"command_id":"cmd","account":"A","phase":"accepted"})
+    assert list(a.records())[0]["phase"] == "accepted"
+    assert len(calls) == 2

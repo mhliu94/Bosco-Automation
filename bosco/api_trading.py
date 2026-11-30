@@ -66,6 +66,7 @@ class OrderJournal:
         self.account = account
         self.ioc_wait_seconds = ioc_wait_seconds
         self._ioc_clock = None
+        self._record_cache = {}
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -112,15 +113,27 @@ class OrderJournal:
         save_session(self.path(key), record)
 
     def records(self):
-        for path in sorted(self.directory.glob("*.json")):
+        # Other processes replace journal files atomically. Validate each file's
+        # identity on every scan, and parse only new or changed records.
+        paths = sorted(self.directory.glob("*.json"))
+        retained = {}
+        for path in paths:
             try:
-                record = json.loads(path.read_text())
-                if not isinstance(record, dict):
-                    raise ValueError
+                info = path.stat()
+                version = (info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+                cached = self._record_cache.get(path)
+                if cached is None or cached[0] != version:
+                    with path.open(encoding="utf-8") as stream:
+                        record = json.load(stream)
+                    if not isinstance(record, dict):
+                        raise ValueError
+                    cached = (version, record)
+                retained[path] = cached
             except (ValueError, OSError):
                 raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from None
-            if record.get("account") == self.account:
-                yield record
+            if cached[1].get("account") == self.account:
+                yield copy.deepcopy(cached[1])
+        self._record_cache = retained
 
 
 class ApiTrading:
@@ -592,12 +605,12 @@ class ApiTrading:
                              f"(requested={quantity}, sellable={sellable}, owned={owned}, "
                              f"available={available}, pending_sells={pending}); short selling is disabled.")
 
-    def _guard_submission(self):
+    def _guard_submission(self, records=None):
         lane = getattr(self, "ticket_lane", None)
         managed = {(row["command"],row["ticket"]) for row in lane.pending() if row["state"]=="active"} if lane else set()
         if any(row.get("sent_at") and row.get("phase") not in {"finished", "rejected"}
                and not (row.get("phase")=="managed" and (row.get("command_id"),row.get("order_id")) in managed)
-               for row in self.journal.records()):
+               for row in (self.journal.records() if records is None else records)):
             raise OrderUncertain("A previous submission is unresolved; reconcile the order journal before placing another order.")
 
     def _market_session(self):
@@ -616,8 +629,8 @@ class ApiTrading:
             raise ValueError("The US market is closed or in an unsupported session; market order was not queued.")
         return session
 
-    def _prepare(self, symbol, quantity, side, price):
-        self._guard_submission()
+    def _prepare(self, symbol, quantity, side, price, *, records=None):
+        self._guard_submission(records)
         counter = "ST/US/" + symbol
         info = self._read("order_info", {"counter_id": counter})
         if info.get("counter_id") != counter:
@@ -801,12 +814,13 @@ class ApiTrading:
                 # If capacity still fills the account afterwards, refresh the
                 # observations before dispatching against the newly available slot.
                 while True:
-                    body, pricing = self._prepare(symbol, quantity, side, price)
+                    records = list(self.journal.records())
+                    body, pricing = self._prepare(symbol, quantity, side, price, records=records)
                     if lane is None or not lane.await_capacity(exclusive=price is None):
                         break
                 # Internal journal identifier only; BSL does not echo a verified
                 # client idempotency key. Never match a lost send by symbol/time.
-                previous = [int(row["request"]["client_request_id"]) for row in self.journal.records() if row.get("request")]
+                previous = [int(row["request"]["client_request_id"]) for row in records if row.get("request")]
                 request_id = str(max([time.time_ns() // 1_000_000, *[x + 1 for x in previous]]))
                 body["client_request_id"] = request_id
                 record = {"account": self.journal.account, "command_id": key, "fingerprint": fingerprint,
@@ -942,9 +956,11 @@ class ApiTrading:
         if not isinstance(identifier, str) or not identifier or identifier != identifier.strip():
             raise ValueError("An exact broker order ID is required.")
         with self._lock():
-            row = self._detail(identifier)
             if dry_run:
+                row = self._detail(identifier)
                 return {"dryRun": True, "orderId": identifier, "status": row["status"]}
+            # _cancel_one reads and verifies the exact ticket immediately before
+            # deciding whether to withdraw. A second pre-delay lookup is redundant.
             self._order_action_delay()
             key = "cancel:" + identifier
             record = self.journal.read(key) or {"account": self.journal.account, "command_id": key,
