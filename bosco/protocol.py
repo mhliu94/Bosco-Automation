@@ -3,6 +3,7 @@
 Read-only enrollment verified on 2026-11-10. No Android runtime is involved.
 The fixed IV and PKCS1v15 padding reproduce the broker's wire protocol.
 """
+from bosco import latency
 from dataclasses import dataclass, field
 import re
 import secrets
@@ -122,6 +123,7 @@ class Connection:
             self.close()
             raise
 
+    @latency.timed("broker_request", "request", arg=1)
     def request(self, tag, fields=None, extra=None, attributes=None, before_send=None):
         if self.socket is None: raise TransportError('Broker is disconnected.')
         c = self.credentials
@@ -155,11 +157,20 @@ class Connection:
                 decoded = decrypt(self.key,payload)
                 if len(decoded)<10: raise TransportError('Truncated broker envelope.')
                 length, inner_code, xml_length = struct.unpack('<IHI',decoded[:10])
-                if length!=len(decoded) or inner_code!=51001 or xml_length!=len(decoded)-10:
-                    raise TransportError('Invalid broker envelope length.')
                 response = xml_parse(decoded[10:])
                 if response.tag in ('kickoff','logout_notify'):
                     raise AuthenticationRequired('Broker revoked the session; sign in and export again.')
+                # Native order/fill notifications may use a different inner
+                # envelope. The bounded outer frame was read in full. Discard
+                # only these identified events; they never establish an order,
+                # fill, cancel, or reply to the outstanding request.
+                if response.tag in ('today_order_notify','today_trade_notify'):
+                    continue
+                if length!=len(decoded) or xml_length!=len(decoded)-10:
+                    raise TransportError(f'Invalid broker envelope length. received={len(decoded)} '
+                                         f'declared={length} xml_declared={xml_length} inner_code={inner_code}')
+                if inner_code!=51001:
+                    raise TransportError('Unexpected broker response envelope type.')
                 if response.tag != tag+'_response' or response.get('msgnum') != msg:
                     continue  # asynchronous order notifications are reconciled by exact ID
                 result = response.findtext('result')

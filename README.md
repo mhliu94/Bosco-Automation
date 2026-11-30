@@ -11,10 +11,10 @@ This implementation targets the native protocol inspected in BSL Android `com.ts
 | Market buy/sell | Native US whole-share market order during the regular session |
 | Extended-hours market command | Converts to a DAY limit order using the opposite side of Kafka `price-books`, as in the reference |
 | Limit buy/sell | Native DAY limit order; buy prices round up to cents, sell prices round down |
-| `LIMIT_ORDER_FOK` | Synthetic limit, wait, then cancel the remainder; partial fills are possible, exactly as in the reference workflow |
+| `LIMIT_ORDER_IOC` | Synthetic limit, wait, then cancel the remainder; partial fills are possible, exactly as in the reference workflow |
 | Cancel all | Reads open orders, cancels each by its exact native order ID, then confirms terminal status |
 | Trading enable/disable | Durable Kafka-controlled state; cancellations remain available when disabled |
-| Account reporting | Cash by currency and positions at startup, periodically, and after order commands |
+| Account reporting | Cash and positions at startup and every 30 seconds, plus position deltas on fills |
 | Order reporting | KTrader v1 snapshots, current New York trading date, durable sequence/outbox and duplicate suppression |
 | Recovery | Account lock, durable pre-send journal, command-ID deduplication, exact-order reconciliation; financial writes are never automatically replayed |
 | CLI/service | Read commands, order previews, standalone order commands, runner control, and systemd user-unit generation |
@@ -91,7 +91,7 @@ The generator uses the current Python executable and config's absolute Linux pat
 | `paths.workDir` | `../work/bosco-wjy/state` |
 | `paths.logDir` | `../logs/bosco-wjy` |
 
-Default pre-action delay is 0 seconds and remains configurable through `api.orderActionDelaySeconds`; the other timings are 2 seconds before post-order reporting, 2 seconds before a synthetic FOK cancellation, 30-second holdings interval, and 300-second maximum command age. Read failures receive at most two attempts. Price-book snapshots expire after 300 seconds. `automation.maxCancelCount` defaults to 50 per cancel-all call.
+Default pre-action delay is 0 seconds and remains configurable through `api.orderActionDelaySeconds`; the IOC deadline is one second after the exact broker ticket first becomes known. The journal preserves that deadline through recovery. The holdings interval is 30 seconds and the maximum command age is 300 seconds. Read failures receive at most two attempts. Price-book snapshots expire after 300 seconds. `automation.maxCancelCount` defaults to 50 per cancel-all call.
 
 `api.positionCost` chooses `diluted` (`cost_price`) or `average` (`avg_price`). Native daily P/L fields are optional; see the protocol notes. `api.brokerTimezone` defaults to `Asia/Hong_Kong` for native timestamps; `api.orderTimezone` is `America/New_York` for the daily reporting boundary.
 
@@ -113,3 +113,15 @@ If the broker revokes/expires the reconnect session, the worker stops intake and
 Tests use synthetic credentials and in-memory broker/Kafka doubles. They include encrypted handshake/framing, request matching, authentication before a durable send marker, lost replies, exact-ID cancellation, pagination, calendar boundaries, no-replay recovery, holdings, and KTrader status schemas. The [initial worker's CI run](https://github.com/mhliu94/Bosco-Automation/actions/runs/42946552571) passed on Linux and Windows: 158 tests and 96 subtests per platform.
 
 See [docs/KAFKA.md](docs/KAFKA.md) for messages and [NOTICE.md](NOTICE.md) for source attribution. The source archive excludes account credentials, captured broker traffic, APK/decompiled app files, reference checkout, and the development virtual environment.
+
+KTrader and Nextgen use `LIMIT_ORDER_IOC` with `time_in_force: IOC` for a limit followed by cancellation of its remaining shares. Partial fills count. The listener also accepts the previous `LIMIT_ORDER_FOK` spelling for retained commands.
+
+### Worker latency
+
+The listener emits JSON events named `broker_latency` to its service log.
+`command_received` records the Kafka timestamp, worker pickup timestamp and
+their difference in milliseconds. `command_execution`, `broker_request` and
+`report_delivery` record UTC Unix start/end milliseconds and monotonic
+`elapsed_ms`. A short hash of the command ID links related events. Broker
+timestamps retain their original precision. Pickup comparisons across hosts
+include any difference between their clocks.

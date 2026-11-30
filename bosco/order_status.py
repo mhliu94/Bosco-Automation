@@ -1,6 +1,7 @@
 """KTrader v1 order snapshots and a durable, acknowledged Kafka outbox."""
 from __future__ import annotations
 
+from bosco import latency
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -147,6 +148,11 @@ def rejection_snapshot(intent, settings, *, command_id, created_at, rejected_at,
     return result
 
 
+def deliverable_on(snapshot, day, zone):
+    return (timestamp(snapshot["created_at"]).astimezone(zone).date() == day or
+            (snapshot["status"] == "REJECTED" and snapshot["order_id"].startswith("local-rejection:")))
+
+
 class OrderStatusPublisher:
     """Persist pending snapshots before send, and published snapshots after ACK.
 
@@ -202,6 +208,7 @@ class OrderStatusPublisher:
         except (OSError, ValueError, TypeError, KeyError):
             raise ValueError("Order publication record is unreadable; preserve it for sequence recovery.") from None
 
+    @latency.timed("report_delivery", "order_status", payload=1)
     def _deliver(self, record, deliver):
         snapshot = record["pending"]
         partition, offset = deliver(snapshot)
@@ -220,7 +227,7 @@ class OrderStatusPublisher:
                 try:
                     if snapshot["account_id"] != self.account:
                         raise ValueError("Order publication account mismatch.")
-                    if timestamp(snapshot["created_at"]).astimezone(self.zone).date() != today:
+                    if not deliverable_on(snapshot, today, self.zone):
                         continue
                     identifier = snapshot["order_id"]
                     record = self._read(identifier)
@@ -259,7 +266,7 @@ class OrderStatusPublisher:
                         raise ValueError("Order publication record filename mismatch.")
                     record = self._read(saved["order_id"])
                     pending = record["pending"]
-                    if pending is not None and timestamp(pending["created_at"]).astimezone(self.zone).date() == today:
+                    if pending is not None and deliverable_on(pending, today, self.zone):
                         self._deliver(record, deliver)
                         sent += 1
                 except Exception as error:

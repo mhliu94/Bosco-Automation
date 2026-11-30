@@ -28,6 +28,20 @@ def native_order(**changes):
         order_time='2026/11/10 23:00:00', ccy='USD', **changes)
 
 
+def test_exchange_cancels_eight_remaining_shares_without_overwriting_order_time():
+    from bosco.mapping import order as map_order
+    raw = native_order()
+    raw.update(order_status="42", filled_qty="92", order_qty="100", order_date="2026/11/19",
+                       order_time="00:19:52", create_time="2026/11/19 00:20:12", update_time="2026/11/19 00:20:12",
+                       avg_price="44.880600", outstanding_qty="0", last_order_action_code="ExchangeCancel")
+    actual = map_order(raw, {})
+    assert actual["status"] == "PartialWithdrawal"
+    assert actual["executed_qty"] == "92"
+    assert float(actual["updated_at"]) - float(actual["submitted_at"]) == 20
+    assert map_order(dict(raw, outstanding_qty="8"), {})["status"] == "UNKNOWN"
+    assert map_order(dict(raw, last_order_action_code=""), {})["status"] == "UNKNOWN"
+
+
 def rows_response(rows, total=None):
     root = ET.Element('response', all_count=str(len(rows) if total is None else total))
     records = ET.SubElement(root, 'records')
@@ -97,15 +111,28 @@ def test_explicit_session_renewal_validates_identity_and_does_not_store_login_pa
 
 def test_cash_uses_actual_currency_ledgers_instead_of_converted_account_totals(client):
     client.connection.pages['currency']=[rows_response([
-        {'ccy_code':'USD','balance':'100.00','static_cash_by_rate':'109.70'},
+        {'ccy_code':'USD','balance':'100.00','cash':'120.00','max_buy':'110.00','today_trade_net_amt':'20.00',
+         'sum_frozen_bal':'10.00','frozen_bal':'10.00','static_cash_by_rate':'109.70'},
         {'ccy_code':'HKD','balance':'50.00','static_cash_by_rate':'855.66'},
         {'ccy_code':'CNY','balance':'25.00','static_cash_by_rate':'750.00'}])]
     client.connection.pages['cash']=[rows_response([
         {'ccy_code':'USD','balance':'109.70'},{'ccy_code':'HKD','balance':'855.66'}])]
     data=client.read('cash').payload['data']
-    assert data['cash_balance']==[{'currency':'USD','balance':'100.00'},
+    assert data['cash_balance']==[{'currency':'USD','balance':'110.00'},
         {'currency':'HKD','balance':'50.00'},{'currency':'CNY','balance':'25.00'}]
     assert [call[0] for call in client.connection.calls]==['currency']
+
+@pytest.mark.parametrize("cash,limit,frozen,expected", [
+    ("120", "120", "0", "120"), ("120", "110", "10", "110"),
+    ("110", "110", "10", "110"), ("120","150","10","110"), ("120","0","120","0"),
+])
+def test_native_usd_trade_cash_caps_credit_and_reserves_buys_once(cash,limit,frozen,expected):
+    from bosco.api import currency_cash
+    from decimal import Decimal
+    row = dict(ccy_code="USD", balance="100", today_trade_net_amt="20", cash=cash, max_buy=limit,
+               sum_frozen_bal=frozen, frozen_bal=frozen)
+    assert currency_cash(row) == Decimal(expected)
+
 
 def test_cash_missing_actual_balance_cannot_fall_back_to_converted_value(client):
     client.connection.pages['currency']=[rows_response([{'ccy_code':'HKD','static_cash_by_rate':'780'}])]
@@ -117,7 +144,7 @@ def test_cancel_uses_the_trading_token_after_detail_read_renewal(client, monkeyp
     client.state['trade_session']='before-read'
     def detail(*args,**kwargs):
         client.state['trade_session']='after-read'
-        return ApiResult('order_detail',200,0,0,'',{'data':{'order':{'native':native_order()}}})
+        return ApiResult('order_detail',200,0,0,'',{'data':{'order':{**client.account_context(), 'id':'BSL-9007199254740993123','native':native_order()}}})
     monkeypatch.setattr(client,'read',detail)
     client.write('withdraw',{'order_id_str':'BSL-9007199254740993123'},before_send=lambda:None)
     assert client.connection.calls[-1][0]=='cancel_order'
@@ -268,11 +295,11 @@ def test_exact_id_history_fallback_does_not_match_similar_symbol(client):
 
 
 def test_paginated_snapshot_requires_completeness_and_no_duplicates(client):
-    client.connection.pages['currency'] = [rows_response([{'ccy_code':'USD','balance':'1'}], 2),
+    client.connection.pages['currency'] = [rows_response([{'ccy_code':'USD','balance':'1','cash':'1','max_buy':'1','sum_frozen_bal':'0','frozen_bal':'0'}], 2),
                                      rows_response([{'ccy_code':'HKD','balance':'2'}], 2)]
     assert len(client.read('cash').payload['data']['cash_balance']) == 2
     assert client.connection.calls[-1][3]['begin'] == '1'
-    client.connection.pages['currency'] = [rows_response([{'ccy_code':'USD','balance':'1'}], 2)]
+    client.connection.pages['currency'] = [rows_response([{'ccy_code':'USD','balance':'1','cash':'1','max_buy':'1','sum_frozen_bal':'0','frozen_bal':'0'}], 2)]
     with pytest.raises(ValueError, match='repeated'):
         client.read('cash')
     client.connection.pages['currency'] = [rows_response([], 2)]
@@ -427,3 +454,11 @@ def test_native_fee_receipt_tracks_cumulative_fills_and_reported_zero(client):
     client._orders()
     receipt = json.loads(path.read_text())
     assert (receipt["id"],receipt["executed_qty"],receipt["total_fees"],receipt["currency"]) == (row["order_id"],"10","1.25","USD")
+
+def test_exact_history_lookup_does_not_page_an_unfiltered_response(client):
+    unrelated = native_order()
+    unrelated["order_id"] = "other"
+    client.connection.pages["history_order"] = [rows_response([unrelated], total=200)]
+    assert client._orders(history=True, identifier="requested") == []
+    history = [call for call in client.connection.calls if call[0] == "history_order"]
+    assert len(history) == 1 and history[0][2]["order_id"] == "requested"

@@ -150,6 +150,42 @@ class TradingTests(unittest.TestCase):
             self.api.cancel_order("missing")
         self.assertEqual(self.broker.writes(), [])
 
+    def test_restart_retries_only_acknowledged_exact_still_working_cancel_once(self):
+        self.broker.orders = {"11": broker_order("11", native={"order_status":"1", "cr_action_code":"",
+                                                              "outstanding_qty":"2"}), "12": broker_order("12")}
+        self.broker.cancel_status = "NewStatus"
+        with self.assertRaises(OrderUncertain):
+            self.api.cancel_order("11")
+        restarted = ApiTrading(self.settings, client=self.broker, sleeper=self.sleeps.append)
+        restarted.recover_pending()
+        self.assertEqual(len(self.broker.writes("withdraw")), 1)
+        with patch("bosco.api_trading.time.time", return_value=time.time()+60):
+            for field, changed in (("cr_action_code", "Cancel"), ("outstanding_qty", "0")):
+                with patch.dict(self.broker.orders["11"]["native"], {field:changed}):
+                    restarted.recover_pending()
+            with patch.dict(self.broker.orders["11"], {"submitted_at":"different"}):
+                restarted.recover_pending()
+            self.assertEqual(len(self.broker.writes("withdraw")), 1)
+            restarted.recover_pending()
+            restarted.recover_pending()
+        sends = self.broker.writes("withdraw")
+        self.assertEqual([call[2]["order_id_str"] for call in sends], ["11", "11"])
+        self.broker.orders["11"]["status"] = "CanceledStatus"
+        self.assertEqual(restarted.recover_pending()["recovered"], 1)
+        self.assertEqual(restarted.journal.read("cancel:11")["status"], "CanceledStatus")
+        self.assertEqual(self.broker.orders["12"]["status"], "NewStatus")
+
+    def test_recovery_only_reads_when_cancel_acknowledgement_was_lost(self):
+        self.broker.orders = {"11": broker_order("11", native={"order_status":"1", "cr_action_code":"",
+                                                               "outstanding_qty":"2"})}
+        self.broker.withdraw_error = TransportError("lost reply")
+        self.broker.cancel_status = "NewStatus"
+        with self.assertRaises(OrderUncertain):
+            self.api.cancel_order("11")
+        with patch("bosco.api_trading.time.time", return_value=time.time()+3600):
+            self.api.recover_pending()
+        self.assertEqual(len(self.broker.writes("withdraw")), 1)
+
     def test_staging_buy_sell_market_limit_and_fok_never_writes(self):
         for side in ("Buy", "Sell"):
             self.assertFalse(self.api.market_order("BIYA", "2", side, no_submit=True)["submitted"])
@@ -184,7 +220,10 @@ class TradingTests(unittest.TestCase):
                     self.api.cancel_all()
                 else:
                     self.api.limit_order("BIYA", "2.28", "2", "Buy", kill=kind == "fok")
-                self.assertEqual(sleeps, [5, 2] if kind == "fok" else [5])
+                self.assertEqual(sleeps[0], 5)
+                self.assertEqual(len(sleeps), 2 if kind == "fok" else 1)
+                if kind == "fok":
+                    self.assertTrue(0 < sleeps[1] <= 1)
 
     def test_market_uses_current_cards_and_exact_broker_id_without_a_price(self):
         result = self.api.market_order("biya", "2", "BUY")
@@ -646,7 +685,10 @@ class TradingTests(unittest.TestCase):
         self.broker.cancel_status = "PartialWithdrawal"
         result = self.api.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
         self.assertEqual(result["status"], "PartialWithdrawal")
-        self.assertEqual(self.sleeps, [0, 2])
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertEqual(self.sleeps[0], 0)
+        self.assertGreater(self.sleeps[1], 0)
+        self.assertLessEqual(self.sleeps[1], 1)
         self.assertEqual([x[1] for x in self.broker.writes()], ["submit", "withdraw"])
         command_context.set("filled-command")
         self.broker.initial_status = "FilledStatus"
@@ -813,7 +855,7 @@ class TradingTests(unittest.TestCase):
 
 
 
-    def test_kafka_redelivery_uses_api_once_and_publishes_after_each_command(self):
+    def test_kafka_redelivery_uses_api_once_without_a_holdings_refresh(self):
         self.settings.data["kafka"] = {"bootstrapServers": "offline", "commandTopic": "commands",
                                        "accountDetailsTopic": "account-details", "consumerGroupId": "test"}
         runner = TradingRunner(self.settings)
@@ -828,6 +870,7 @@ class TradingTests(unittest.TestCase):
         events = []
         order_updates = []
         def poll(timeout):
+            runner._publish_orders(producer, self.api.poll_order_status()["orders"])
             item = next(messages, None)
             events.append("poll")
             if item is None:
@@ -852,7 +895,7 @@ class TradingTests(unittest.TestCase):
         self.assertEqual(len(self.broker.writes("submit")), 1)
         self.assertEqual(consumer.commit.call_count, 2)
         self.assertEqual(events, ["positions", "poll", "commit", "poll", "commit", "poll"])
-        self.assertEqual([call.args for call in publish_sleep.call_args_list], [(2,), (2,)])
+        publish_sleep.assert_not_called()
         self.assertEqual(len(order_updates), 1)
         self.assertEqual(order_updates[0]["command_id"], "kafka-duplicate")
         self.price_books.start.assert_called_once_with()
@@ -884,6 +927,7 @@ class TradingTests(unittest.TestCase):
             now += seconds
 
         def poll(timeout):
+            runner._publish_orders(producer, self.api.poll_order_status()["orders"])
             item = next(queued, None)
             if item is None:
                 runner.running = False
@@ -913,12 +957,8 @@ class TradingTests(unittest.TestCase):
               patch.object(self.broker, "read", side_effect=read),
               patch.object(runner, "_publish_snapshot", side_effect=publish)):
             runner.run()
-        self.assertEqual(events, [
-            ("query", 0), ("publish", 0),
-            ("sleep", 0, 0), ("commit", 0), ("sleep", 0, 2), ("query", 2),
-            ("sleep", 2, 0), ("commit", 2), ("sleep", 2, 2), ("query", 4),
-            ("sleep", 4, 0), ("commit", 4), ("sleep", 4, 2), ("query", 6),
-        ])
+        self.assertEqual(events, [("query", 0), ("publish", 0)] +
+                         [event for _ in range(3) for event in (("sleep", 0, 0), ("commit", 0))])
         self.assertEqual(len(self.broker.writes("submit")), 2)
         self.assertEqual(len(self.broker.writes("withdraw")), 2)
         self.assertEqual(consumer.commit.call_count, 3)

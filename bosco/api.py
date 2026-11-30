@@ -33,8 +33,42 @@ def load_session(path):
     if state.get('schema_version')!=1: raise SessionError('Unsupported credentials schema.')
     return state
 
+def currency_cash(row):
+    if row['ccy_code'] != 'USD':
+        return numeric(row['balance'], 'cash balance')
+    # The USD row is native cash. The separate cash endpoint translates all currencies.
+    cash = numeric(row['cash'], 'USD trade-date cash')
+    limit = numeric(row['max_buy'], 'US market buy limit')
+    # Cap the broker's buying limit at cash principal, including today's trades.
+    # Apply holds to gross principal only, never subtract them from the net buy limit.
+    frozen = max(numeric(row['sum_frozen_bal'], 'USD frozen total'),
+                 numeric(row['frozen_bal'], 'USD frozen balance'))
+    if frozen < 0:
+        raise ValueError('Invalid USD frozen cash.')
+    if frozen:
+        gross = numeric(row['balance'], 'USD ledger balance') + numeric(row['today_trade_net_amt'], 'USD net trades')
+        cash = min(cash, gross - frozen)
+    return min(cash, limit)
+
+
+def cancel_ticket_identity(row):
+    return {k:row[k] for k in ('id','counter_id','submitted_at','action','quantity','price','order_type')}
+
+
+def still_working_after_cancel(row, identity):
+    native = row.get('native', {})
+    return (identity == cancel_ticket_identity(row)
+            and row['status'] in ('NewStatus','PartialFilledStatus')
+            and native.get('order_status') in ('1','2')
+            and native.get('cr_action_code') == ''
+            and numeric(native.get('outstanding_qty'), 'outstanding quantity') > 0)
+
+
 class ApiClient:
     def __init__(self, settings, *, connection_factory=Connection):
+        from .order_batch import OrderBatch
+        self._order_batch=OrderBatch()
+        self.share_order_reads=False
         self._connection_lock=threading.RLock()
         self._last_renewal_attempt=float("-inf")
         self._retry_not_before=0.0
@@ -138,6 +172,13 @@ class ApiClient:
             records=root.find('records')
             if records is None: raise ValueError('Broker omitted the records container.')
             rows=[dict(row.attrib) for row in records if row.tag=='row']
+            # Never page through unrelated historical tickets if the broker
+            # ignores the exact order_id supplied with a detail lookup.
+            if tag == 'history_order' and extra and extra.get('order_id'):
+                matches = [row for row in rows if row.get('order_id') == extra['order_id']]
+                if len(matches) > 1:
+                    raise ValueError('Broker returned duplicate exact order IDs.')
+                return matches
             try: expected=int(root.attrib['all_count'])
             except (KeyError,ValueError): raise ValueError('Broker omitted the complete record count.') from None
             if expected<0 or (total is not None and total!=expected):
@@ -155,7 +196,12 @@ class ApiClient:
             cursor=next_cursor
         raise ValueError('Broker pagination exceeded its configured limit.')
 
-    def _orders(self, *, history=False, identifier=None):
+    def _orders(self, *, history=False, identifier=None, fresh=False):
+        if history or not self.share_order_reads:
+            return self._fetch_orders(history=history,identifier=identifier)
+        return self._order_batch.read(self._fetch_orders,fresh=fresh)
+
+    def _fetch_orders(self, *, history=False, identifier=None):
         fields={'market_code':'','order_type':''}
         extra={}
         tag='today_order'
@@ -201,18 +247,19 @@ class ApiClient:
             # currency. `currency` is the actual per-currency cash ledger.
             rows=self._rows('currency',{'market_code':''},{'force_data_fetch':'Y'})
             data={'account_channel':context['account_channel'],'account_no':self.state['account_number'],
-                  'cash_balance':[{'currency':r['ccy_code'],'balance':str(numeric(r['balance'],'cash balance'))} for r in rows]}
+                  'cash_balance':[{'currency':r['ccy_code'],'balance':str(currency_cash(r))} for r in rows]}
         elif endpoint=='orders':
             # Fetch the complete native list once. The workflow's adapter page is complete.
             if params.get('page',1)!=1: raise ValueError('Unexpected normalized order page.')
-            rows=self._orders()
+            rows=self._orders(fresh=params.get('status')==1)
             if params.get('status')==1:
                 from .api_trading import TERMINAL
                 rows=[r for r in rows if r['status'] not in TERMINAL]
             data={'orders':rows,'has_more':False,'count':len(rows)}
         elif endpoint=='order_detail':
             identifier=params.get('order_id_str') or params['order_id']
-            rows=[r for r in self._orders() if r['id']==identifier]
+            current = self._fetch_orders() if params.get('_inside_write') else self._orders()
+            rows=[r for r in current if r['id']==identifier]
             if not rows: rows=[r for r in self._orders(history=True,identifier=identifier) if r['id']==identifier]
             if len(rows)!=1: raise ValueError('Exact order is not yet confirmed by the broker.')
             data={'order':rows[0]}
@@ -221,8 +268,10 @@ class ApiClient:
             # USD ledger, use whole-share US stock tickets, and let the broker enforce
             # instrument permissions at submission. No invented quote or fee-card IDs.
             cash=self.read('cash').payload['data']
-            usd=any(r['currency']=='USD' for r in cash['cash_balance'])
+            usd_rows=[r for r in cash['cash_balance'] if r['currency']=='USD']
+            usd=bool(usd_rows)
             data={'counter_id':params['counter_id'],'buy_lot_size':'1','sell_lot_size':'1',
+                  'verified_usd_available':usd_rows[0]['balance'] if len(usd_rows)==1 else None,
                   'channel_infos':{**context,'support_trade':usd,'restricted':False,'settlement_currency':['USD'] if usd else [],
                     'order_type_config':{'MO':{'support_sessions':[1],'support_time_in_forces':[0]},
                                          'LO':{'support_sessions':[1,2],'support_time_in_forces':[0]}}}}
@@ -272,21 +321,47 @@ class ApiClient:
             # The app leaves order_validity absent for DAY, adding GTD only for expiry orders.
             extra.update(extended_trading='Y' if body['order_type']=='LO' else 'N')
             # A reference value is not presumed to be an idempotency key.
-            response=self.connection.request('place_order',fields,extra,before_send=before_send)
+            self._order_batch.invalidate()
+            try:
+                response=self.connection.request('place_order',fields,extra,before_send=before_send)
+            finally:
+                self._order_batch.invalidate()
             identifier=response.findtext('order_id')
             if not identifier: raise TransportError('Submission reply has no exact order ID.')
             return {'order_id_str':identifier}
         identifier=body['order_id_str']
         # Refresh before cancel so all fields belong to this exact account/order.
-        row=self.read('order_detail',{'order_id_str':identifier}).payload['data']['order']['native']
+        detail=self.read('order_detail',{'order_id_str':identifier,'_inside_write':True}).payload['data']['order']
+        if 'retry_identity' in body and not still_working_after_cancel(detail, body['retry_identity']):
+            return {'order_id_str':identifier, 'skipped':True}
+        return self._withdraw_verified(identifier, detail, before_send=before_send)
+
+    @serialized
+    def _withdraw_verified(self, identifier, detail, *, before_send):
+        # The IOC workflow has already checked this exact broker row against the
+        # account and the original submission. A normal cancel reads it above.
+        if str(detail.get('id')) != identifier or any(
+                str(detail.get(k, '')) != v for k, v in self.account_context().items()):
+            raise ValueError('Cancellation detail does not match the exact account and order.')
+        row=detail['native']
         # The read can renew the login and invalidate the earlier trading token.
         # Authenticate again before the cancellation's durable dispatch marker.
-        self._trade_ready()
-        extra['trade_session']=self.state['trade_session']
+        try:
+            self._trade_ready()
+        except AuthenticationRequired:
+            self._renew_read_session()
+            self._trade_ready()
+        extra={'trade_session':self.state['trade_session'],'terminal_type':'ANDROID'}
         fields={k:row[k] for k in ('market_code','stock_code','order_side','trade_type','order_qty','order_price','order_time','related_order_id') if row.get(k)}
         fields.update(order_id=identifier,terminal_type='ANDROID',ccy_code=row.get('ccy','USD'))
         extra.update({k:row[k] for k in ('extended_trading','order_txn_reference','orderdate','sys_date','consign_id','orderGroupID') if row.get(k)})
-        self.connection.request('cancel_order',fields,extra,before_send=before_send)
+        self._order_batch.invalidate()
+        try:
+            self.connection.request('cancel_order',fields,extra,before_send=before_send)
+        finally:
+            self._order_batch.invalidate()
+        if not self.share_order_reads:
+            self.connection.close()
         return {'order_id_str':identifier}
 
 TradingApiClient=ApiClient

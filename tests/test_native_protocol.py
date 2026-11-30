@@ -112,6 +112,17 @@ def test_password_login_omits_expired_session_fields(connected):
     assert 'internet_session' not in request.find('extra').attrib
     assert request.findtext('password')=='synthetic-secret'
 
+
+@pytest.mark.parametrize('tag', ['today_order_notify', 'today_trade_notify'])
+def test_order_notifications_never_acknowledge_the_pending_request(connected, tag):
+    connection, peer = connected
+    event = ET.Element(tag)
+    ET.SubElement(event, 'result').text = '1'
+    peer.enqueue(event, inner=51002)
+    response = connection.request('cash')
+    assert response.tag == 'cash_response'
+    assert response.get('msgnum') == peer.requests[-1].get('msgnum')
+
 def test_login_handshake_does_not_try_expired_reconnect(connected):
     connection,peer=connected
     peer.requests.clear()
