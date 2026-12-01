@@ -363,6 +363,10 @@ class ApiTrading:
         """Keep the already-read result so fast local fills need no extra poll."""
         from .order_status import order_snapshot
         try:
+            if row.get("status") == "RejectedStatus" and not row.get("msg"):
+                reason = record.get("submission_error", {}).get("reason")
+                if reason:
+                    row = dict(row, msg=reason)
             record["order_snapshot"] = order_snapshot(row, self.settings, observed_at=datetime.now(timezone.utc),
                 command_id=record["command_id"] if record.get("intent") else None)
         except (ValueError, TypeError, KeyError):
@@ -370,16 +374,27 @@ class ApiTrading:
 
     def _order_snapshots(self, observed):
         from .order_polling import OrderPollingState
-        from .order_status import order_snapshot
+        from .order_status import order_snapshot, TERMINAL_STATUSES
 
         tracking = OrderPollingState(self.settings)
         records = list(self.journal.records())
+        recovered_history = []
         commands = {record["order_id"]: record["command_id"] for record in records
                     if record.get("order_id") and record.get("intent")}
         errors = 0
         # Restore original submission observations before later cancel observations.
         for record in sorted(records, key=lambda item: not item.get("intent")):
             snapshot = record.get("order_snapshot")
+            if (record.get("submission_error") and snapshot and snapshot.get("command_id") == record["command_id"]
+                    and snapshot["status"] in TERMINAL_STATUSES):
+                if not tracking.is_today(snapshot["created_at"]):
+                    recovered_history.append(snapshot)
+                    continue
+                cached = tracking.data["snapshots"].get(snapshot["order_id"])
+                if cached and tracking.terminal(snapshot["order_id"]) and not cached.get("command_id"):
+                    identity = ("created_at", "symbol", "side", "quantity", "order_type", "limit_price")
+                    if all(cached.get(k) == snapshot.get(k) for k in identity):
+                        tracking.observe(dict(cached, command_id=record["command_id"]))
             if snapshot and not tracking.terminal(snapshot["order_id"]):
                 if snapshot["order_id"] not in tracking.data["snapshots"] or snapshot["status"] in {
                         "FILLED", "CANCELED", "REJECTED", "EXPIRED"}:
@@ -435,6 +450,7 @@ class ApiTrading:
                 errors += 1
                 LOG.error("Nonterminal order confirmation deferred order_id=%s; will retry next refresh.", identifier)
         snapshots = list(tracking.data["snapshots"].values())
+        snapshots.extend(recovered_history)
         snapshots.extend(record["rejection_snapshot"] for record in records if record.get("rejection_snapshot"))
         LOG.info("Order polling completed open_observed=%d pending=%d terminal_cached=%d errors=%d.",
                  len(seen), len(tracking.data["pending"]),
@@ -702,22 +718,30 @@ class ApiTrading:
 
     def _reconcile(self, record, key):
         workflow_step("reconcile_submission")
-        if not record.get("order_id"):
-            matches = [row for row in self._orders()
+        identifier = record.get("order_id") or record.get("submission_error", {}).get("order_id")
+        if not identifier:
+            matches = [row for row in self._orders(include_terminal=True)
                        if row.get("client_request_id") == record["request"]["client_request_id"]]
             if len(matches) == 1:
-                record["order_id"] = order_id(matches[0])
-                record["phase"] = "accepted"
-                self.journal.save(key, record)
+                identifier = order_id(matches[0])
             else:
                 raise OrderUncertain("Submission outcome is unknown; it was not resubmitted. Inspect the order journal and broker orders.")
-        row = self._detail(record["order_id"])
+        row = self._detail(order_id({"id": identifier}))
         expected = record["request"]
         if (row.get("counter_id") != expected["counter_id"] or str(row.get("action")) != expected["action"]
                 or decimal(row.get("quantity")) != decimal(expected["quantity"])
                 or row.get("order_type") != expected["order_type"]
                 or (expected["order_type"] == "LO" and decimal(row.get("price")) != decimal(expected["price"]))):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
+        if not record.get("order_id"):
+            if any(other.get("intent") and other.get("order_id") == identifier and other["command_id"] != key
+                   for other in self.journal.records()):
+                raise OrderUncertain("Broker ticket is already linked to a different command.", submitted=True)
+            if record.get("submission_error", {}).get("order_id"):
+                if decimal(row.get("submitted_at")) < int(record["sent_at"]):
+                    raise OrderUncertain("Broker ticket predates the dispatched command.", submitted=True)
+            record.update(order_id=identifier, phase="accepted")
+            self.journal.save(key, record)
         return row
 
     def _wait_ioc_deadline(self, record):
@@ -823,6 +847,8 @@ class ApiTrading:
                 previous = [int(row["request"]["client_request_id"]) for row in records if row.get("request")]
                 request_id = str(max([time.time_ns() // 1_000_000, *[x + 1 for x in previous]]))
                 body["client_request_id"] = request_id
+                # Save the native request/reply correlation before the socket write.
+                body["msgnum"] = "place_order_response_" + str(time.time_ns())
                 record = {"account": self.journal.account, "command_id": key, "fingerprint": fingerprint,
                           "intent": intent, "request": body, "pricing": pricing, "phase": "prepared"}
                 self.journal.save(key, record)
@@ -838,8 +864,23 @@ class ApiTrading:
                     record.update(order_id=order_id(response), phase="accepted")
                     self.journal.save(key, record)
                 except ApiError as error:
-                    # The adapter marks unclassified broker failures as ambiguous.
-                    record["phase"] = "rejected" if 400 <= error.result.http_status < 500 else "ambiguous"
+                    result = error.result
+                    if result.path == "place_order" and record.get("sent_at"):
+                        record["submission_error"] = {
+                            "code": result.api_code, "msgnum": result.request_id,
+                            "reason": error_detail(result.payload.get("reason", ""), self.settings),
+                            "order_id": result.payload.get("order_id"),
+                        }
+                    record["phase"] = "rejected" if 400 <= result.http_status < 500 else "ambiguous"
+                    if record["phase"] == "rejected" and record.get("sent_at"):
+                        from .order_status import rejection_snapshot
+                        message = f"Broker rejected submission: {error}"
+                        if record.get("submission_error", {}).get("reason"):
+                            message += " " + record["submission_error"]["reason"]
+                        record["rejection_snapshot"] = rejection_snapshot(
+                            intent, self.settings, command_id=key, message=message,
+                            created_at=datetime.fromtimestamp(record["sent_at"], timezone.utc),
+                            rejected_at=datetime.now(timezone.utc))
                     self.journal.save(key, record)
                     if record["phase"] == "rejected":
                         raise

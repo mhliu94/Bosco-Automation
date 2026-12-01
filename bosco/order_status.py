@@ -15,6 +15,7 @@ from .api import save_session
 from .lock import OperationLock
 
 LOG = logging.getLogger("bosco")
+TERMINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
 MAX_SEQUENCE = 2**53 - 1
 STATUS = {
     **dict.fromkeys(("NotReported", "ReplacedNotReported", "ProtectedNotReported",
@@ -149,7 +150,9 @@ def rejection_snapshot(intent, settings, *, command_id, created_at, rejected_at,
 
 
 def deliverable_on(snapshot, day, zone):
-    return (timestamp(snapshot["created_at"]).astimezone(zone).date() == day or
+    created = timestamp(snapshot["created_at"]).astimezone(zone).date()
+    return (created == day or
+            (created < day and snapshot.get("command_id") and snapshot["status"] in TERMINAL_STATUSES) or
             (snapshot["status"] == "REJECTED" and snapshot["order_id"].startswith("local-rejection:")))
 
 

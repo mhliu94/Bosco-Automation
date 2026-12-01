@@ -66,7 +66,7 @@ class NativePeer:
     def close(self):
         self.socket = None
 
-    def request(self, tag, fields=None, extra=None, attributes=None, before_send=None):
+    def request(self, tag, fields=None, extra=None, attributes=None, before_send=None, *, msgnum=None):
         if before_send:
             before_send()
         self.events.append(tag)
@@ -77,6 +77,7 @@ class NativePeer:
             return ET.fromstring('<login_trade_response><trade_session>synthetic-trade</trade_session>'
                 '<trade_expiry_time>2099/01/01 00:00:00</trade_expiry_time></login_trade_response>')
         if tag == 'place_order':
+            self.placement_msgnum = msgnum
             return ET.fromstring('<place_order_response><order_id>BSL-9007199254740993123</order_id></place_order_response>')
         if tag == 'cancel_order':
             return ET.Element('cancel_order_response')
@@ -244,9 +245,11 @@ def test_renewal_refuses_to_interrupt_running_worker(client):
 @pytest.mark.parametrize('kind,price,trade_type,extended', [('LO', '12.34', '2', 'Y'), ('MO', None, '6', 'N')])
 def test_submission_native_fields_and_auth_before_send_marker(client, kind, price, trade_type, extended):
     body = dict(counter_id='ST/US/TEST', action='1', order_type=kind, quantity='10', client_request_id='internal-only')
+    body['msgnum'] = 'place_order_response_1796078212942000000'
     if price:
         body['price'] = price
     result = client.write('submit', body, before_send=lambda: client.connection.events.append('durable-marker'))
+    assert client.connection.placement_msgnum == body['msgnum']
     assert result == {'order_id_str': 'BSL-9007199254740993123'}
     assert client.connection.events == ['connect', 'login_trade', 'durable-marker', 'place_order']
     tag, fields, extra, _ = client.connection.calls[-1]

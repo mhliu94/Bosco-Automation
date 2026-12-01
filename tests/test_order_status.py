@@ -195,6 +195,18 @@ class OrderStatusTests(unittest.TestCase):
             self.assertEqual(self.publish(dict(self.snapshot, created_at=created.isoformat())), 0)
         self.assertEqual(self.sent, [])
 
+    def test_prior_day_correlated_final_retries_with_same_sequence(self):
+        final = dict(self.snapshot, created_at=(self.now - timedelta(days=1)).isoformat(),
+                     command_id="child-before-midnight", status="REJECTED", filled_quantity=0)
+        def unavailable(_):
+            raise RuntimeError("Kafka unavailable")
+        with self.assertRaises(RuntimeError):
+            self.publisher.publish([final], unavailable)
+        self.publisher = OrderStatusPublisher(self.settings)
+        self.assertEqual(self.publisher.publish([], self.deliver), 1)
+        self.assertEqual(self.sent[0], dict(final, sequence=0))
+        self.assertEqual(self.publisher.publish([final], self.deliver), 0)
+
     def test_midnight_and_dst_day_boundaries(self):
         for now, current, old in (("2026-03-08T05:01:00+00:00", "2026-03-08T05:00:00+00:00", "2026-03-08T04:59:00+00:00"),
                                   ("2026-11-01T06:01:00+00:00", "2026-11-01T05:00:00+00:00", "2026-11-01T03:59:00+00:00")):

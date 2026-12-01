@@ -77,6 +77,8 @@ def order(row, context, zone='Asia/Hong_Kong'):
     }
     if row.get('update_time'):
         result['updated_at']=broker_time(row['update_time'],row.get('order_date') or row.get('orderdate'),zone)
+    if status == 'RejectedStatus' and row.get('reject_reason'):
+        result['msg'] = row['reject_reason']
     # Client IDs are not invented from symbol/time. Unknown sends remain guarded.
     return result
 

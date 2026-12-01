@@ -178,6 +178,77 @@ class CommandRejectionTests(unittest.TestCase):
         self.assertEqual(result.committed[0]["phase"], "ambiguous")
         self.assertNotIn("rejection_snapshot", result.committed[0])
 
+    def test_native_no_ticket_refusal_survives_failed_publication_and_restart(self):
+        command = dict(self.command, side="BUY", qty_shares=2)
+        self.broker.submit_error = ApiError(ApiResult("place_order", 422, "113", 1, "msg-1",
+                                                     {"reason": "Order rejected, market closed"}))
+        failed = self.session([command], fail_rejections=True)
+        record = failed.committed[0]
+        self.assertEqual(record["submission_error"]["msgnum"], "msg-1")
+        self.assertEqual(record["submission_error"]["code"], "113")
+        snapshot = record["rejection_snapshot"]
+        self.assertEqual((snapshot["command_id"], snapshot["status"], snapshot["filled_quantity"]),
+                         (command["command_id"], "REJECTED", 0))
+        self.assertIn("market closed", snapshot["message"])
+        restarted = self.session([command])
+        self.assertIn(dict(snapshot, sequence=0), restarted.sent)
+        self.assertEqual(len(self.broker.writes("submit")), 1)
+
+    def test_error_ticket_is_verified_after_restart_even_if_it_filled(self):
+        import time
+        ticket = "9007199254740993123"
+        self.broker.fail_detail = True
+        self.broker.submit_error = ApiError(ApiResult("place_order", 503, "116", 1, "msg-2",
+                                                     {"order_id": ticket, "reason": "Place Order Failed"}))
+        command = dict(self.command, side="BUY", qty_shares=2)
+        result = self.session([command])
+        record = result.committed[0]
+        self.assertEqual(record["submission_error"]["order_id"], ticket)
+        self.assertNotIn("order_id", record)
+        self.assertNotIn("rejection_snapshot", record)
+        self.broker.fail_detail = False
+        row = self.broker.orders[ticket]
+        row.update(status="FilledStatus", executed_qty="2", executed_price="13",
+                   submitted_at=str(int(record["sent_at"])), updated_at=str(time.time()))
+        api = self.api()
+        api.recover_pending()
+        reports = api.poll_order_status()["orders"]
+        self.assertTrue(any(r["order_id"] == ticket and r.get("command_id") == command["command_id"]
+                            and r["status"] == "FILLED" and r["filled_quantity"] == 2 for r in reports))
+        self.assertEqual(len(self.broker.writes("submit")), 1)
+
+    def test_error_ticket_for_different_order_stays_unbound(self):
+        ticket = "other-ticket"
+        self.broker.orders[ticket] = broker_order(ticket, quantity="1000", status="RejectedStatus")
+        self.broker.submit_error = ApiError(ApiResult("place_order", 503, "108", 1, "msg-3",
+                                                     {"order_id": ticket, "reason": "Insufficient Shares"}))
+        record = self.session([dict(self.command, side="BUY", qty_shares=2)]).committed[0]
+        self.assertEqual(record["phase"], "ambiguous")
+        self.assertNotIn("order_id", record)
+        self.assertNotIn("rejection_snapshot", record)
+
+    def test_late_ticket_binding_enriches_a_previously_observed_terminal_status(self):
+        from bosco.order_polling import OrderPollingState
+        from bosco.order_status import order_snapshot
+        ticket = "9007199254740993123"
+        self.broker.fail_detail = True
+        self.broker.submit_error = ApiError(ApiResult("place_order", 503, "108", 1, "msg-4",
+                                                     {"order_id": ticket, "reason": "Insufficient Shares"}))
+        command = dict(self.command, side="BUY", qty_shares=2)
+        record = self.session([command]).committed[0]
+        row = self.broker.orders[ticket]
+        row.update(status="RejectedStatus", submitted_at=str(int(record["sent_at"])))
+        cache = OrderPollingState(self.settings)
+        cache.observe(order_snapshot(row, self.settings, observed_at=datetime.now(timezone.utc)))
+        cache.save()
+        self.broker.fail_detail = False
+        api = self.api()
+        api.recover_pending()
+        report, = api.poll_order_status()["orders"]
+        self.assertEqual((report["order_id"], report["command_id"], report["status"], report["filled_quantity"]),
+                         (ticket, command["command_id"], "REJECTED", 0))
+        self.assertEqual(len(self.broker.writes("submit")), 1)
+
     def test_authentication_challenge_does_not_commit_or_report_rejection(self):
         self.broker.before_error = AuthenticationRequired("Verification needed")
         result = self.session([dict(self.command, side="BUY", qty_shares=2)])

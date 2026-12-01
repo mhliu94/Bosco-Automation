@@ -22,6 +22,8 @@ class Peer:
         self.requests = []
         self.events = []
         self.result = '1'
+        self.order_id = 'BSL-9007199254740993123'
+        self.error_message = None
         self.drop_reply = False
         self.wrong_reply = False
         self.heartbeat = False
@@ -76,7 +78,10 @@ class Peer:
                 self.enqueue(wrong)
             reply = ET.Element(root.tag+'_response', msgnum=root.get('msgnum'))
             ET.SubElement(reply, 'result').text = self.result
-            ET.SubElement(reply, 'order_id').text = 'BSL-9007199254740993123'
+            if self.order_id is not None:
+                ET.SubElement(reply, 'order_id').text = self.order_id
+            if self.error_message:
+                ET.SubElement(reply, 'err_msg').text = self.error_message
             self.enqueue(reply)
 
 
@@ -153,8 +158,30 @@ def test_unclassified_error_retains_ambiguous_send_status(connected):
     connection, peer = connected
     peer.result = 'Some.Unverified.Error'
     with pytest.raises(ApiError) as caught:
-        connection.request('place_order')
+        connection.request('place_order', msgnum='place_order_response_1796078212942000000')
     assert caught.value.result.http_status == 503
+    assert caught.value.result.payload['order_id'] == peer.order_id
+    assert caught.value.result.request_id == peer.requests[-1].get('msgnum')
+    assert caught.value.result.request_id == 'place_order_response_1796078212942000000'
+
+
+@pytest.mark.parametrize('code,ticket,reason,expected', [
+    ('108', None, 'Insufficient Shares', 422), ('113', None, None, 422),
+    ('108', '160780', 'Insufficient Shares', 503),
+    ('108', None, 'Order received, waiting for confirmation', 503),
+    ('73', None, None, 503), ('9', None, None, 503), ('116', None, None, 503),
+    ('TSCI_020_00002', None, None, 503), ('', None, None, 503),
+])
+def test_matched_placement_refusal_evidence(connected, code, ticket, reason, expected):
+    connection, peer = connected
+    peer.result, peer.order_id, peer.error_message = code, ticket, reason
+    with pytest.raises(ApiError) as caught:
+        connection.request('place_order')
+    result = caught.value.result
+    assert result.http_status == expected
+    assert result.payload.get('order_id') == ticket
+    if reason:
+        assert result.payload['reason'] == reason
 
 
 def test_auth_rejection_closes_connection(connected):

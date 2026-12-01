@@ -39,7 +39,9 @@ Position fields map native `qty`, `qty_sellable`, `latest_price`, `market_value`
 
 ## Recovery
 
-BSL has no verified echoed client request ID or server idempotency key. Local command IDs prevent replay inside the preserved account journal, but are not sent as a presumed broker deduplication token. An acknowledged order is reconciled by its exact ID and ticket fields. A sent request without an exact acknowledgment remains ambiguous and blocks new submissions. Unclassified broker errors are also ambiguous; they are not treated as definite rejection.
+Before sending, the worker journals the Nextgen command ID and the native placement message number (`msgnum`). Bosco echoes the message number on the reply. A matching placement error records its native result code, error text and any ticket number. When a ticket is present, recovery verifies its account, submission time and order terms against current orders or history and reports the broker's actual status and cumulative fills.
+
+For a ticketless reply, the worker recognizes a limited set of placement refusals from the BSL 1.0.6 error catalog, including 107 (insufficient funds), 108 (insufficient shares) and 113 (market closed). It requires any accompanying error text to agree with the catalog. It persists a zero-fill rejection linked to the original command before Kafka delivery. A timeout, pending confirmation (73), conflicting evidence or an unknown error keeps the submission under reconciliation. Empty order lists alone cannot resolve it. Recovery never repeats the placement.
 
 For an unresolved send, stop the runner and preserve `state/api/orders/` and the broker's order evidence. Establish whether an order exists, its exact ID, and its ticket from the broker before reconciling the journal. Do not delete the journal, retry with a new command ID, or infer identity from symbol/time alone. No automatic guess or automatic resubmission is implemented.
 

@@ -323,7 +323,8 @@ class ApiClient:
             # A reference value is not presumed to be an idempotency key.
             self._order_batch.invalidate()
             try:
-                response=self.connection.request('place_order',fields,extra,before_send=before_send)
+                options = {'msgnum': body['msgnum']} if 'msgnum' in body else {}
+                response=self.connection.request('place_order',fields,extra,before_send=before_send,**options)
             finally:
                 self._order_batch.invalidate()
             identifier=response.findtext('order_id')

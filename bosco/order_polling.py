@@ -4,9 +4,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from .api import save_session
-from .order_status import state_fields, timestamp
-
-TERMINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+from .order_status import TERMINAL_STATUSES, state_fields, timestamp
 
 def valid_id(value):
     return isinstance(value,str) and bool(value) and value.strip()==value and len(value)<=256 and not value.startswith('local-rejection:')

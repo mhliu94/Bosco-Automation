@@ -40,6 +40,30 @@ class ApiError(RuntimeError):
         self.result = result
         super().__init__(f'Broker refused request (code={result.api_code}).')
 
+# BSL 1.0.6 btrade_error_code resources for definite placement refusals.
+# Generic placement/desk errors and "received, waiting for confirmation" (73)
+# do not establish whether an order exists.
+PLACE_ORDER_REFUSALS = {
+    '102': 'Stock code empty', '103': 'Order quantity cannot be 0',
+    '105': 'The order price cannot be 0', '107': 'Insufficient fund',
+    '108': 'Insufficient shares', '110': 'Invalid order quantity',
+    '113': 'Order rejected, market closed',
+}
+
+def place_order_error(response, code, msgnum, credentials):
+    ticket = response.findtext('order_id')
+    reason = ' '.join((response.findtext('err_msg') or '').split())
+    for key in ('password', 'trade_password', 'session', 'trade_session', 'internet_session'):
+        secret = credentials.get(key)
+        if secret and secret.strip():
+            reason = reason.replace(secret, '<redacted>')
+    known = PLACE_ORDER_REFUSALS.get(code)
+    refused = not ticket and known and (not reason or reason.casefold() == known.casefold())
+    detail = {'reason': (reason or known or '')[:1024]}
+    if ticket:
+        detail['order_id'] = ticket
+    return ApiError(ApiResult('place_order', 422 if refused else 503, code, 0, msgnum, detail))
+
 def xml_parse(data):
     if b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():
         raise TransportError('Unexpected XML declaration.')
@@ -124,10 +148,10 @@ class Connection:
             raise
 
     @latency.timed("broker_request", "request", arg=1)
-    def request(self, tag, fields=None, extra=None, attributes=None, before_send=None):
+    def request(self, tag, fields=None, extra=None, attributes=None, before_send=None, *, msgnum=None):
         if self.socket is None: raise TransportError('Broker is disconnected.')
         c = self.credentials
-        msg = tag+'_response_'+str(time.time_ns())
+        msg = msgnum or tag+'_response_'+str(time.time_ns())
         root = ET.Element(tag, {'msgnum':msg, **(attributes or {})})
         common = {'user_id':c['user_id'], 'password':' ', 'ae':c['account_number'],
                   'session':c['session'], 'language':'EN', 'mts':str(time.time_ns()//1000000)}
@@ -177,11 +201,12 @@ class Connection:
                 if result != '1':
                     safe_code = result if result and re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',result) else 'unrecognized'
                     auth = ('password','session','login','2fa','otp','verification','device')
+                    if tag == 'place_order' and response.findtext('order_id'):
+                        raise place_order_error(response,safe_code,msg,c)
                     if tag in ('reconnect','login_trade') or any(x in safe_code.lower() for x in auth) or safe_code.startswith('TSCI_110_') or safe_code=='TSCI_010_00007':
                         raise AuthenticationRequired(f'Broker authentication required (code={safe_code}).')
-                    # No native rejection-code allowlist has been verified with a
-                    # live submission. Preserve the send guard for every failure;
-                    # only exact order status can establish a terminal rejection.
+                    if tag == 'place_order':
+                        raise place_order_error(response,safe_code,msg,c)
                     raise ApiError(ApiResult(tag,503,safe_code,0,msg,{}))
                 return response
         except (OSError, EOFError):
