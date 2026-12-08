@@ -50,6 +50,13 @@ PLACE_ORDER_REFUSALS = {
     '113': 'Order rejected, market closed',
 }
 
+# Bosco returned this explicit refusal without a ticket or a usable result code.
+SAME_PRICE_REFUSALS = {
+    '要求已被拒绝, 没有足够限额或违反规则不允许同时拥有相同产品及价钱之买入/沽出订单',
+    'request rejected. insufficient limit or rule violated cannot have '
+    'o/s buy/sell order with same product and price',
+}
+
 def place_order_error(response, code, msgnum, credentials):
     ticket = response.findtext('order_id')
     reason = ' '.join((response.findtext('err_msg') or '').split())
@@ -58,7 +65,10 @@ def place_order_error(response, code, msgnum, credentials):
         if secret and secret.strip():
             reason = reason.replace(secret, '<redacted>')
     known = PLACE_ORDER_REFUSALS.get(code)
-    refused = not ticket and known and (not reason or reason.casefold() == known.casefold())
+    refused = not ticket and (
+        (known and (not reason or reason.casefold() == known.casefold()))
+        or (code == 'unrecognized' and reason.casefold() in SAME_PRICE_REFUSALS)
+    )
     detail = {'reason': (reason or known or '')[:1024]}
     if ticket:
         detail['order_id'] = ticket

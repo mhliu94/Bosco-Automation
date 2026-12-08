@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 
 from jsonschema import Draft202012Validator, FormatChecker
 
@@ -16,6 +17,7 @@ from bosco.api import ApiError, ApiResult, AuthenticationRequired, TransportErro
 from bosco.api_trading import ApiTrading
 from bosco.config import Settings
 from bosco.diagnostics import command_context
+from bosco.protocol import place_order_error
 from bosco.runner import TradingRunner
 from tests.test_api_trading import Broker, broker_order
 from tests.test_runner import FakeProducer
@@ -193,6 +195,29 @@ class CommandRejectionTests(unittest.TestCase):
         restarted = self.session([command])
         self.assertIn(dict(snapshot, sequence=0), restarted.sent)
         self.assertEqual(len(self.broker.writes("submit")), 1)
+
+    def test_same_price_refusal_reports_original_sell_once(self):
+        reason = "要求已被拒绝, 没有足够限额或违反规则不允许同时拥有相同产品及价钱之买入/沽出订单"
+        command = dict(self.command, command_id="same-price-sell", qty_shares=1, limit_price=9.5)
+
+        def reject(operation, body, *, before_send):
+            self.assertEqual(operation, "submit")
+            before_send()
+            reply = ET.Element("place_order_response", msgnum=body["msgnum"])
+            ET.SubElement(reply, "err_msg").text = reason
+            raise place_order_error(reply, "unrecognized", body["msgnum"], {})
+
+        with patch.object(self.broker, "write", side_effect=reject) as submit:
+            result = self.session([command, command])
+        submit.assert_called_once()
+        report, = [row for row in result.sent if row.get("command_id") == command["command_id"]]
+        self.assertEqual((report["status"], report["filled_quantity"], report["quantity"],
+                          report["limit_price"], report["side"]), ("REJECTED", 0, 1, 9.5, "SELL"))
+        self.assertIn(reason, report["message"])
+        record = result.committed[0]
+        self.assertEqual(record["phase"], "rejected")
+        self.assertEqual(record["submission_error"]["msgnum"], record["request"]["msgnum"])
+        self.assertEqual(record["rejection_snapshot"]["order_id"], report["order_id"])
 
     def test_error_ticket_is_verified_after_restart_even_if_it_filled(self):
         import time

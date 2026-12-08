@@ -165,12 +165,20 @@ def test_unclassified_error_retains_ambiguous_send_status(connected):
     assert caught.value.result.request_id == 'place_order_response_1796078212942000000'
 
 
+SAME_PRICE_REASON = ('Request Rejected. Insufficient Limit Or Rule Violated Cannot Have '
+                     'O/S Buy/Sell Order With Same Product And Price')
+
+
 @pytest.mark.parametrize('code,ticket,reason,expected', [
     ('108', None, 'Insufficient Shares', 422), ('113', None, None, 422),
     ('108', '160780', 'Insufficient Shares', 503),
     ('108', None, 'Order received, waiting for confirmation', 503),
     ('73', None, None, 503), ('9', None, None, 503), ('116', None, None, 503),
     ('TSCI_020_00002', None, None, 503), ('', None, None, 503),
+    ('', None, SAME_PRICE_REASON, 422),
+    ('', '172928', SAME_PRICE_REASON, 503),
+    ('73', None, SAME_PRICE_REASON, 503),
+    ('', None, 'Request Rejected. Insufficient Limit Or Rule Violated', 503),
 ])
 def test_matched_placement_refusal_evidence(connected, code, ticket, reason, expected):
     connection, peer = connected
