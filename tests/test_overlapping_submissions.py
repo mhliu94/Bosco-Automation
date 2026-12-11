@@ -102,16 +102,19 @@ def test_prior_day_exact_history_releases_only_the_matching_reservation():
 
 
 @pytest.mark.parametrize("terminal_second,quantity,releases", [(0,2,True),(7,2,True),(4,2,False),(7,3,False)])
-def test_prior_day_reservation_uses_its_exact_confirmed_cancel(terminal_second, quantity, releases):
-    import time
-    from datetime import datetime, timezone
+@pytest.mark.parametrize("hour", [12, 23])
+def test_prior_day_reservation_uses_its_exact_confirmed_cancel(terminal_second, quantity, releases, hour):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
     case = fixtures.TradingTests()
     case.setUp()
     api = case.api
     try:
         ticket = api.limit_order("BIYA","2.28","2","Buy")["orderId"]
         original = api.journal.read("test-command")
-        sent = int(time.time()) - 2*86400
+        # The 23:59:57 Eastern case confirms the cancel on the next day.
+        local = datetime.now(ZoneInfo("America/New_York")) - timedelta(days=2)
+        sent = int(local.replace(hour=hour, minute=59, second=57).timestamp())
         def stamp(offset):
             return datetime.fromtimestamp(sent+offset, timezone.utc).isoformat()
         original.update(sent_at=sent+.1)

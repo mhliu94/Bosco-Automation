@@ -195,6 +195,29 @@ class OrderStatusTests(unittest.TestCase):
             self.assertEqual(self.publish(dict(self.snapshot, created_at=created.isoformat())), 0)
         self.assertEqual(self.sent, [])
 
+    def test_pending_manual_order_retries_unchanged_after_midnight(self):
+        failed = Mock(side_effect=RuntimeError("Kafka timeout"))
+        with self.assertLogs("bosco", level="ERROR"), self.assertRaises(RuntimeError):
+            self.publisher.publish([self.snapshot], failed)
+        with patch("bosco.order_status.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now + timedelta(days=1)
+            restarted = OrderStatusPublisher(self.settings)
+            self.assertEqual(restarted.publish([], self.deliver), 1)
+            self.assertEqual(restarted.publish([], self.deliver), 0)
+        self.assertEqual(self.sent, [failed.call_args.args[0]])
+
+    def test_overnight_status_keeps_command_and_never_reopens_or_reduces_fills(self):
+        self.publish(dict(self.snapshot, command_id="original"))
+        with patch("bosco.order_status.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now + timedelta(days=1)
+            partial = dict(self.snapshot, status="PARTIALLY_FILLED", filled_quantity=1, average_fill_price=2.28)
+            self.assertEqual(self.publish(partial), 1)
+            self.assertEqual(self.publish(), 0)
+            self.assertEqual(self.publish(dict(partial, status="CANCELED")), 1)
+            self.assertEqual(self.publish(partial), 0)
+        self.assertEqual([(r["command_id"], r["sequence"]) for r in self.sent],
+                         [("original", 0), ("original", 1), ("original", 2)])
+
     def test_prior_day_correlated_final_retries_with_same_sequence(self):
         final = dict(self.snapshot, created_at=(self.now - timedelta(days=1)).isoformat(),
                      command_id="child-before-midnight", status="REJECTED", filled_quantity=0)

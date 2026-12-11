@@ -61,6 +61,11 @@ checked before credentials are replaced. Dispatched financial requests are never
 replayed by renewal. Commands, holdings, and order polling share a serialized
 native connection so concurrent reconnects do not compete for the session.
 
+If another process has refreshed the saved session, the worker tries that
+session once. A broker refusal during reconnect falls back to the configured
+account login under the same renewal lock and cooldown. The standalone
+`authenticate` check also handles an expired reconnect before trading login.
+
 Repeated session revocations during the cooldown are transient: reads defer until
 the remaining cooldown elapses, then re-login automatically. The order monitor
 stays alive and its wait is interruptible on shutdown. Invalid login credentials,

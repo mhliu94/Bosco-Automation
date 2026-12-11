@@ -71,7 +71,9 @@ The schema is [tests/fixtures/order-status.v1.schema.json](../tests/fixtures/ord
 
 Statuses: `PENDING_NEW`, `NEW`, `PARTIALLY_FILLED`, `PENDING_CANCEL`, `FILLED`, `CANCELED`, `REJECTED`, `EXPIRED`, `UNKNOWN`. A partial withdrawal is `CANCELED` with its real nonzero fill quantity. A locally refused ticket uses `local-rejection:<hash>` instead of inventing a broker order ID.
 
-Only the current New York trading date is published, as in the reference. Terminal records stop detail polling after durable observation. Pending reports are persisted before publish and acknowledged afterward. A crash between Kafka acknowledgment and the local save may resend the exact same sequence/payload; the control server should deduplicate `(account_id, order_id, sequence)`.
+The worker discovers orders on their creation day in `api.orderTimezone` (New York by default). Known tickets remain tracked across midnight and restarts. The first poll after upgrade restores missing open orders from delivery receipts and confirmed broker observations. Old journal IDs alone do not trigger a history lookup. When a working order disappears, the worker checks its exact ticket until the broker confirms a final status.
+
+Reports retain the original creation time, originating command and per-order sequence across days. Pending reports are persisted before publication and retried with their original payload until acknowledged. A crash between Kafka acknowledgment and the local save may resend the same sequence and payload. The control server should deduplicate `(account_id, order_id, sequence)`.
 
 ## Price books
 

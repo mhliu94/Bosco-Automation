@@ -149,13 +149,6 @@ def rejection_snapshot(intent, settings, *, command_id, created_at, rejected_at,
     return result
 
 
-def deliverable_on(snapshot, day, zone):
-    created = timestamp(snapshot["created_at"]).astimezone(zone).date()
-    return (created == day or
-            (created < day and snapshot.get("command_id") and snapshot["status"] in TERMINAL_STATUSES) or
-            (snapshot["status"] == "REJECTED" and snapshot["order_id"].startswith("local-rejection:")))
-
-
 class OrderStatusPublisher:
     """Persist pending snapshots before send, and published snapshots after ACK.
 
@@ -226,14 +219,27 @@ class OrderStatusPublisher:
                           float(self.settings.get("automation.lockTimeoutSeconds", 300))):
             today = datetime.now(timezone.utc).astimezone(self.zone).date()
             observed_ids = {snapshot["order_id"] for snapshot in snapshots}
+            polled = None
             for snapshot in snapshots:
                 try:
                     if snapshot["account_id"] != self.account:
                         raise ValueError("Order publication account mismatch.")
-                    if not deliverable_on(snapshot, today, self.zone):
+                    created = timestamp(snapshot["created_at"]).astimezone(self.zone).date()
+                    if created > today:
                         continue
                     identifier = snapshot["order_id"]
                     record = self._read(identifier)
+                    if (created < today and not snapshot.get("command_id")
+                            and not record["pending"] and not record["published"]
+                            and not (snapshot["status"] == "REJECTED" and identifier.startswith("local-rejection:"))):
+                        # A manual ticket can be durably observed before midnight
+                        # and reach the outbox for the first time just afterward.
+                        if polled is None:
+                            from .order_polling import OrderPollingState
+                            polled = OrderPollingState(self.settings).data["snapshots"]
+                        known = polled.get(identifier)
+                        if known is None or state_fields(known) != state_fields(snapshot):
+                            continue
                     if record["pending"] is not None:
                         self._deliver(record, deliver)
                         sent += 1
@@ -248,8 +254,14 @@ class OrderStatusPublisher:
                                 for k in ("created_at", "symbol", "side", "quantity", "order_type", "limit_price")):
                             raise ValueError("Conflicting order identity in command receipt.")
                         snapshot = dict(previous, command_id=cid)
-                    if previous is not None and previous["created_at"] != snapshot["created_at"]:
-                        raise ValueError("Order creation time changed for an existing order ID.")
+                    if previous:
+                        if previous["created_at"] != snapshot["created_at"]:
+                            raise ValueError("Order creation time changed for an existing order ID.")
+                        if (previous["status"] in TERMINAL_STATUSES and snapshot["status"] not in TERMINAL_STATUSES
+                                or snapshot["filled_quantity"] < previous["filled_quantity"]):
+                            continue
+                        if previous.get("command_id") and not snapshot.get("command_id"):
+                            snapshot = dict(snapshot, command_id=previous["command_id"])
                     changed = previous is None or state_fields(previous) != state_fields(snapshot)
                     if not changed:
                         continue
@@ -279,7 +291,7 @@ class OrderStatusPublisher:
                         raise ValueError("Order publication record filename mismatch.")
                     record = self._read(saved["order_id"])
                     pending = record["pending"]
-                    if pending is not None and deliverable_on(pending, today, self.zone):
+                    if pending is not None and timestamp(pending["created_at"]).astimezone(self.zone).date() <= today:
                         self._deliver(record, deliver)
                         sent += 1
                 except Exception as error:

@@ -200,7 +200,7 @@ class ApiTrading:
             if sent.date() >= now.astimezone(zone).date():
                 continue
             self._last_history_command = key
-            terminal = self._recorded_cancel_terminal(record, zone)
+            terminal = self._recorded_cancel_terminal(record)
             if terminal:
                 lane.observe([terminal])
                 if lane.owner(ticket)[1] == "done":
@@ -218,7 +218,7 @@ class ApiTrading:
             LOG.info("Carried order reservation checked status=%s", snapshot["status"])
             return
 
-    def _recorded_cancel_terminal(self, original, zone):
+    def _recorded_cancel_terminal(self, original):
         from .order_status import STATUS, timestamp
         ticket = original["order_id"]
         cancel = self.journal.read("cancel:" + ticket)
@@ -239,10 +239,9 @@ class ApiTrading:
             # broker-confirmed terminal and original ticket terms must all match.
             dispatched = cancel.get("cancel_sent_at")
             if (not dispatched or not original["sent_at"] <= dispatched <= cancel["updated_at"]
-                    or created.astimezone(zone).date() != observed.astimezone(zone).date()
                     or int(observed.timestamp()) != int(dispatched)):
                 return None
-        return final
+        return dict(final, created_at=first["created_at"], command_id=original["command_id"])
 
     def _settle_ticket(self, key):
         worker = copy.copy(self)
@@ -376,8 +375,8 @@ class ApiTrading:
         from .order_polling import OrderPollingState
         from .order_status import order_snapshot, TERMINAL_STATUSES
 
-        tracking = OrderPollingState(self.settings)
         records = list(self.journal.records())
+        tracking = OrderPollingState(self.settings, records)
         recovered_history = []
         commands = {record["order_id"]: record["command_id"] for record in records
                     if record.get("order_id") and record.get("intent")}
@@ -387,7 +386,8 @@ class ApiTrading:
             snapshot = record.get("order_snapshot")
             if (record.get("submission_error") and snapshot and snapshot.get("command_id") == record["command_id"]
                     and snapshot["status"] in TERMINAL_STATUSES):
-                if not tracking.is_today(snapshot["created_at"]):
+                if (tracking.day(snapshot["created_at"]) < tracking.today
+                        and snapshot["order_id"] not in tracking.data["pending"]):
                     recovered_history.append(snapshot)
                     continue
                 cached = tracking.data["snapshots"].get(snapshot["order_id"])
@@ -395,20 +395,23 @@ class ApiTrading:
                     identity = ("created_at", "symbol", "side", "quantity", "order_type", "limit_price")
                     if all(cached.get(k) == snapshot.get(k) for k in identity):
                         tracking.observe(dict(cached, command_id=record["command_id"]))
-            if snapshot and not tracking.terminal(snapshot["order_id"]):
-                if snapshot["order_id"] not in tracking.data["snapshots"] or snapshot["status"] in {
-                        "FILLED", "CANCELED", "REJECTED", "EXPIRED"}:
-                    snapshot = dict(snapshot)
-                    if commands.get(snapshot["order_id"]):
-                        snapshot["command_id"] = commands[snapshot["order_id"]]
-                    try:
+            if snapshot:
+                identifier = snapshot["order_id"]
+                try:
+                    if tracking.terminal(identifier) or not tracking.accepts(
+                            identifier, snapshot["created_at"], recorded_at=record.get("updated_at")):
+                        continue
+                    if identifier not in tracking.data["snapshots"] or snapshot["status"] in TERMINAL_STATUSES:
+                        if identifier in commands:
+                            snapshot = dict(snapshot, command_id=commands[identifier])
                         tracking.observe(snapshot)
-                    except (ValueError, TypeError, KeyError) as error:
-                        errors += 1
-                        LOG.error("Journal order snapshot deferred order_id=%s: %s", snapshot["order_id"], error)
+                except (ValueError, TypeError, KeyError) as error:
+                    errors += 1
+                    LOG.error("Journal order snapshot deferred order_id=%s: %s", identifier, error)
             elif (record.get("order_id") and record.get("sent_at")
                   and record.get("result", {}).get("status") not in TERMINAL
-                  and record.get("broker_status") not in TERMINAL):
+                  and record.get("broker_status") not in TERMINAL
+                  and tracking.accepts(record["order_id"], record["sent_at"])):
                 tracking.track(record["order_id"], record["sent_at"])
         tracking.save()
         seen = set()
@@ -426,7 +429,7 @@ class ApiTrading:
             if tracking.terminal(identifier):
                 continue
             try:
-                if not tracking.is_today(row.get("submitted_at")):
+                if not tracking.accepts(identifier, row.get("submitted_at")):
                     continue
                 tracking.track(identifier, row["submitted_at"])
                 seen.add(identifier)
@@ -441,8 +444,8 @@ class ApiTrading:
         for identifier in sorted(set(tracking.data["pending"]) - seen):
             try:
                 row = self._detail(identifier)
-                if not tracking.is_today(row.get("submitted_at")):
-                    raise ValueError("Order detail is not from today's trading date.")
+                if not tracking.accepts(identifier, row.get("submitted_at")):
+                    raise ValueError("Order detail has a future creation date.")
                 tracking.observe(order_snapshot(row, self.settings, observed_at=observed,
                                                 command_id=commands.get(identifier)))
                 tracking.save()

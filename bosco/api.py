@@ -124,8 +124,14 @@ class ApiClient:
             changed=latest.get('session')!=self.state.get('session')
             self.state=latest;self.connection.credentials=latest
             if changed:
-                self.connection.connect()
-                return
+                # A concurrent renewal may have saved a session the broker has
+                # since revoked. Give it one reconnect, then use this same
+                # locked renewal attempt for the normal account login.
+                try:
+                    self.connection.connect()
+                    return
+                except AuthenticationRequired:
+                    self.connection.close()
             password=read_passwords(self.settings.resolve_path(password_file)).get('account_password')
             if not password:raise AuthenticationRequired('Private account password is unavailable.')
             self.connection.connect(reconnect=False)
@@ -283,7 +289,12 @@ class ApiClient:
 
     @serialized
     def authenticate_trade(self):
-        self._ensure()
+        # The standalone authentication check can start on an expired session.
+        # Only recover a failed reconnect here, never retry a refused trade login.
+        try:
+            self._ensure()
+        except AuthenticationRequired:
+            self._renew_read_session()
         password=self.settings.get('bosco.tradePassword') or self.state.get('trade_password')
         if not password: raise AuthenticationRequired('Trading password is missing from the private credentials file.')
         response=self.connection.request('login_trade',{'password':password,'terminal_type':'ANDROID'},

@@ -175,6 +175,36 @@ def test_read_authentication_renews_once_without_replaying_writes(client, monkey
         client.write('submit',{'counter_id':'ST/US/TEST','action':'1','order_type':'LO','quantity':'1','price':'2'},before_send=lambda:None)
     assert client.connection.request.call_count==1
 
+def test_rejected_replacement_session_uses_one_normal_login(client, tmp_path):
+    from unittest.mock import Mock, call
+    password = tmp_path / 'passwords.txt'
+    password.write_text('account_password=synthetic-login\ntrading_password=synthetic-trade\n')
+    client.settings.data['api'].update(passwordFile=str(password), deviceOsVersion='16')
+    client.connection.socket = True
+    save_session(client.settings.session_path, dict(client.state, session='superseded'))
+    client.connection.connect = Mock(side_effect=[AuthenticationRequired('expired replacement'), None])
+    login = ET.fromstring(login_export()['login_xml'])
+    ok = ET.Element('query_response')
+    client.connection.request = Mock(side_effect=[AuthenticationRequired('expired'), login, ok])
+    assert client._request('today_order') is ok
+    assert client.connection.connect.call_args_list == [call(), call(reconnect=False)]
+    assert [c.args[0] for c in client.connection.request.call_args_list] == ['today_order', 'login', 'today_order']
+    assert json.loads(client.settings.session_path.read_text())['session'] == login.findtext('session')
+
+
+def test_standalone_trade_check_renews_reconnect_but_never_retries_denied_login(client, tmp_path):
+    from unittest.mock import Mock
+    password = tmp_path / 'passwords.txt'
+    password.write_text('account_password=synthetic-login\ntrading_password=synthetic-trade\n')
+    client.settings.data['api'].update(passwordFile=str(password), deviceOsVersion='16')
+    client.connection.connect = Mock(side_effect=[AuthenticationRequired('reconnect'), None])
+    client.connection.request = Mock(side_effect=[
+        ET.fromstring(login_export()['login_xml']), AuthenticationRequired('trade denied')])
+    with pytest.raises(AuthenticationRequired, match='trade denied'):
+        client.authenticate_trade()
+    assert [c.args[0] for c in client.connection.request.call_args_list] == ['login', 'login_trade']
+
+
 def test_read_renewal_rejects_wrong_identity_without_overwriting_session(client, tmp_path):
     from unittest.mock import Mock
     password=tmp_path/'passwords.txt';password.write_text('account_password=synthetic-login\ntrading_password=synthetic-trade\n')
